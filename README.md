@@ -1,0 +1,61 @@
+# qget
+
+A small, native Linux download manager with a **reliable scheduler** and **reliable stop/remove controls**, built in Rust (egui) on top of [aria2](https://aria2.github.io/) via JSON-RPC.
+
+Made to replace Persepolis's flaky scheduled downloads: pausing and removing always act immediately, and every finished file can be verified against an expected SHA-256.
+
+## Features
+
+- Add many HTTP/HTTPS/FTP URLs at once, per-item destination folder
+- Live queue: state, progress, speed
+- Controls via aria2 RPC: **Start, Pause, Resume, Remove, Retry**
+- **Scheduler**: start at HH:MM, optional stop at HH:MM, optional daily repeat
+- Settings: connections, split, **speed limit**, **retry policy**
+- **SHA-256 verification** on completion, with `checksum-failed` badge and one-click retry
+- **Clipboard monitor**: URL copied elsewhere is offered for adding
+- **Finish action** when the queue drains: notify (default), suspend, or shutdown (30 s cancellable countdown)
+- Queue and settings persist in `~/.config/qget/`
+
+## Requirements
+
+- `aria2` (the app starts and owns its own `aria2c` RPC instance on `127.0.0.1:6800`)
+- A desktop session (X11 or Wayland) for the GUI
+
+## Build & run
+
+```bash
+cargo build --release
+./target/release/qget
+```
+
+## Headless self-test
+
+Starts aria2, downloads a URL, waits for completion and optionally verifies a SHA-256:
+
+```bash
+./target/release/qget --selftest http://127.0.0.1:8000/test.bin [expected-sha256]
+```
+
+## Config
+
+| Path | Contents |
+|---|---|
+| `~/.config/qget/config.json` | settings |
+| `~/.config/qget/queue.json` | download queue |
+| `~/.config/qget/aria2.session` | aria2 resume session |
+
+## Known limitations
+
+- No torrents/magnets (HTTP/FTP only)
+- The scheduler runs only while qget is open
+- aria2 engine options (connections, split) apply to new downloads
+
+## Roadmap
+
+- Tray icon with hide-to-tray
+- Per-item speed limits / proxy
+- Export/import queue
+
+## License
+
+TBD.

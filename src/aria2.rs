@@ -1,0 +1,147 @@
+use crate::model::Settings;
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub struct Aria2 {
+    child: Child,
+    port: u16,
+    secret: String,
+}
+
+impl Aria2 {
+    pub fn start(settings: &Settings) -> Result<Self> {
+        let port = 6800u16;
+        let secret = format!(
+            "qget{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        );
+        let session = crate::model::config_dir().join("aria2.session");
+        let limit = if settings.speed_limit_kb > 0 {
+            format!("{}K", settings.speed_limit_kb)
+        } else {
+            "0".into()
+        };
+        let child = Command::new("aria2c")
+            .args([
+                "--enable-rpc",
+                "--rpc-listen-all=false",
+                "--rpc-allow-origin-all=false",
+                "--rpc-listen-port",
+                &port.to_string(),
+                "--rpc-secret",
+                &secret,
+                "--continue=true",
+                "--max-concurrent-downloads=2",
+                "--file-allocation=falloc",
+                "--auto-file-renaming=false",
+                "--allow-overwrite=false",
+                "--summary-interval=0",
+                "--connect-timeout=15",
+                "--timeout=30",
+                "--max-connection-per-server",
+                &settings.connections.to_string(),
+                "--split",
+                &settings.split.to_string(),
+                "--max-tries",
+                &settings.max_tries.to_string(),
+                "--retry-wait",
+                &settings.retry_wait.to_string(),
+                "--max-overall-download-limit",
+                &limit,
+                "--save-session",
+                session.to_str().unwrap_or("/tmp/aria2.session"),
+                "--save-session-interval=30",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("failed to start aria2c (is aria2 installed?)")?;
+        let me = Self {
+            child,
+            port,
+            secret,
+        };
+        // wait for the RPC server to come up
+        for _ in 0..50 {
+            if me.call("aria2.getVersion", json!([])).is_ok() {
+                return Ok(me);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        bail!("aria2 RPC did not start on port {port}");
+    }
+
+    pub fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let mut p = vec![json!(format!("token:{}", self.secret))];
+        if let Some(arr) = params.as_array() {
+            p.extend(arr.iter().cloned());
+        }
+        let body = json!({"jsonrpc": "2.0", "id": "qget", "method": method, "params": p});
+        let resp = ureq::post(&format!("http://127.0.0.1:{}/jsonrpc", self.port))
+            .header("Content-Type", "application/json")
+            .send(body.to_string())
+            .context("aria2 RPC request failed")?;
+        let text = resp.into_body().read_to_string()?;
+        let v: Value = serde_json::from_str(&text)?;
+        if let Some(e) = v.get("error") {
+            bail!("aria2 error: {e}");
+        }
+        Ok(v.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    pub fn add_uri(&self, url: &str, dir: &str, checksum: Option<&str>) -> Result<String> {
+        let mut opts = json!({"dir": dir, "continue": "true"});
+        if let Some(c) = checksum {
+            opts["checksum"] = json!(format!("sha-256={c}"));
+        }
+        let r = self.call("aria2.addUri", json!([[url], opts]))?;
+        Ok(r.as_str().unwrap_or_default().to_string())
+    }
+
+    pub fn tell_status(&self, gid: &str) -> Result<Value> {
+        self.call("aria2.tellStatus", json!([gid]))
+    }
+    pub fn pause(&self, gid: &str) -> Result<()> {
+        self.call("aria2.pause", json!([gid]))?;
+        Ok(())
+    }
+    pub fn unpause(&self, gid: &str) -> Result<()> {
+        self.call("aria2.unpause", json!([gid]))?;
+        Ok(())
+    }
+    pub fn remove(&self, gid: &str) -> Result<()> {
+        self.call("aria2.remove", json!([gid]))?;
+        Ok(())
+    }
+    pub fn pause_all(&self) -> Result<()> {
+        self.call("aria2.pauseAll", json!([]))?;
+        Ok(())
+    }
+    pub fn unpause_all(&self) -> Result<()> {
+        self.call("aria2.unpauseAll", json!([]))?;
+        Ok(())
+    }
+    pub fn set_speed_limit(&self, kb: u32) -> Result<()> {
+        let v = if kb > 0 { format!("{kb}K") } else { "0".into() };
+        self.call(
+            "aria2.changeGlobalOption",
+            json!([{ "max-overall-download-limit": v }]),
+        )?;
+        Ok(())
+    }
+    pub fn global_stat(&self) -> Result<Value> {
+        self.call("aria2.getGlobalStat", json!([]))
+    }
+}
+
+impl Drop for Aria2 {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}

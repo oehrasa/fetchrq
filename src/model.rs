@@ -1,0 +1,181 @@
+use chrono::NaiveTime;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::PathBuf;
+
+pub fn config_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    let dir = PathBuf::from(home).join(".config/qget");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct QueueItem {
+    pub id: u64,
+    pub url: String,
+    pub dir: String,
+    #[serde(default)]
+    pub checksum: Option<String>, // hex sha256
+    #[serde(default)]
+    pub gid: Option<String>,
+    #[serde(default = "default_state")]
+    pub state: String, // waiting scheduled downloading paused verifying complete checksum-failed error
+    #[serde(default)]
+    pub start_at: Option<String>, // "HH:MM"
+    #[serde(default)]
+    pub stop_at: Option<String>,
+    #[serde(default)]
+    pub daily: bool,
+    #[serde(default)]
+    pub retry_count: u32,
+    // transient UI fields
+    #[serde(skip)]
+    pub progress: f32,
+    #[serde(skip)]
+    pub speed: String,
+    #[serde(skip)]
+    pub file_path: Option<String>,
+}
+
+fn default_state() -> String {
+    "waiting".into()
+}
+
+impl QueueItem {
+    pub fn new(id: u64, url: String, dir: String, checksum: Option<String>) -> Self {
+        Self {
+            id,
+            url,
+            dir,
+            checksum,
+            gid: None,
+            state: default_state(),
+            start_at: None,
+            stop_at: None,
+            daily: false,
+            retry_count: 0,
+            progress: 0.0,
+            speed: String::new(),
+            file_path: None,
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self.state.as_str(),
+            "complete" | "checksum-failed" | "error"
+        )
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct Settings {
+    pub download_dir: String,
+    pub connections: u32,
+    pub split: u32,
+    pub speed_limit_kb: u32, // 0 = unlimited
+    pub max_tries: u32,
+    pub retry_wait: u32,
+    pub finish_action: String, // notify | suspend | shutdown
+    pub clipboard: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        Self {
+            download_dir: format!("{home}/Downloads/isos"),
+            connections: 8,
+            split: 8,
+            speed_limit_kb: 0,
+            max_tries: 5,
+            retry_wait: 5,
+            finish_action: "notify".into(),
+            clipboard: true,
+        }
+    }
+}
+
+pub fn load_settings() -> Settings {
+    let path = config_dir().join("config.json");
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_settings(s: &Settings) {
+    let path = config_dir().join("config.json");
+    if let Ok(j) = serde_json::to_string_pretty(s) {
+        let _ = fs::write(path, j);
+    }
+}
+
+pub fn load_queue() -> Vec<QueueItem> {
+    let path = config_dir().join("queue.json");
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_queue(q: &[QueueItem]) {
+    let path = config_dir().join("queue.json");
+    if let Ok(j) = serde_json::to_string_pretty(q) {
+        let _ = fs::write(path, j);
+    }
+}
+
+pub fn parse_hhmm(s: &str) -> Option<NaiveTime> {
+    NaiveTime::parse_from_str(s.trim(), "%H:%M").ok()
+}
+
+/// True if `now` is inside the [start, stop) window (handles wrap past midnight).
+pub fn in_window(now: NaiveTime, start: NaiveTime, stop: NaiveTime) -> bool {
+    if start <= stop {
+        now >= start && now < stop
+    } else {
+        now >= start || now < stop
+    }
+}
+
+pub fn sha256_file(path: &str) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut f = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(s: &str) -> NaiveTime {
+        parse_hhmm(s).unwrap()
+    }
+
+    #[test]
+    fn window_simple() {
+        assert!(in_window(t("03:00"), t("02:00"), t("06:00")));
+        assert!(!in_window(t("01:00"), t("02:00"), t("06:00")));
+    }
+
+    #[test]
+    fn window_wraps_midnight() {
+        assert!(in_window(t("23:30"), t("22:00"), t("02:00")));
+        assert!(in_window(t("01:00"), t("22:00"), t("02:00")));
+        assert!(!in_window(t("12:00"), t("22:00"), t("02:00")));
+    }
+}

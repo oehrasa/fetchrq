@@ -1,0 +1,459 @@
+use crate::aria2::Aria2;
+use crate::model::{
+    in_window, load_queue, load_settings, parse_hhmm, save_queue, save_settings, sha256_file,
+    QueueItem, Settings,
+};
+use chrono::Local;
+use egui::{Color32, RichText};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub struct QgetApp {
+    settings: Settings,
+    queue: Vec<QueueItem>,
+    aria: Option<Aria2>,
+    aria_error: Option<String>,
+    new_url: String,
+    new_hash: String,
+    message: Option<(String, Instant)>,
+    selected: Option<usize>,
+    last_tick: Instant,
+    last_clip: String,
+    clipboard: Option<arboard::Clipboard>,
+    hash_tx: Sender<(u64, bool)>,
+    hash_rx: Receiver<(u64, bool)>,
+    finish_done: bool,
+    pending_finish: Option<(String, Instant)>,
+    _lock: Option<std::fs::File>,
+    dirty: bool,
+}
+
+impl QgetApp {
+    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+        let settings = load_settings();
+        let mut queue = load_queue();
+        // downloads from a previous run can't be reconciled to a live gid reliably
+        for it in &mut queue {
+            if matches!(it.state.as_str(), "downloading" | "verifying") {
+                it.state = "paused".into();
+            }
+        }
+        let (hash_tx, hash_rx) = channel();
+        let lock = Self::take_lock();
+        let (aria, aria_error) = match Aria2::start(&settings) {
+            Ok(a) => (Some(a), None),
+            Err(e) => (None, Some(format!("{e:#}"))),
+        };
+        Self {
+            settings,
+            queue,
+            aria,
+            aria_error,
+            new_url: String::new(),
+            new_hash: String::new(),
+            message: None,
+            selected: None,
+            last_tick: Instant::now() - Duration::from_secs(5),
+            last_clip: String::new(),
+            clipboard: arboard::Clipboard::new().ok(),
+            hash_tx,
+            hash_rx,
+            finish_done: false,
+            pending_finish: None,
+            _lock: lock,
+            dirty: false,
+        }
+    }
+
+    fn take_lock() -> Option<std::fs::File> {
+        use fs2::FileExt;
+        let path = crate::model::config_dir().join("qget.lock");
+        let f = std::fs::File::create(path).ok()?;
+        if f.try_lock_exclusive().is_ok() { Some(f) } else { None }
+    }
+
+    fn say(&mut self, m: impl Into<String>) {
+        self.message = Some((m.into(), Instant::now()));
+    }
+
+    fn add_urls(&mut self) {
+        let urls: Vec<String> = self
+            .new_url
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| l.starts_with("http") || l.starts_with("ftp"))
+            .map(|s| s.to_string())
+            .collect();
+        if urls.is_empty() {
+            self.say("No http(s) URL found to add");
+            return;
+        }
+        let base = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let hash = if self.new_hash.trim().is_empty() {
+            None
+        } else {
+            Some(self.new_hash.trim().to_lowercase())
+        };
+        for (i, u) in urls.iter().enumerate() {
+            self.queue.push(QueueItem::new(
+                base + i as u64,
+                u.clone(),
+                self.settings.download_dir.clone(),
+                hash.clone(),
+            ));
+        }
+        let n = urls.len();
+        self.new_url.clear();
+        self.new_hash.clear();
+        self.finish_done = false;
+        self.dirty = true;
+        self.say(format!("Added {n} download(s)"));
+    }
+
+    fn start_item(&mut self, idx: usize) {
+        let Some(aria) = &self.aria else { return };
+        let dir = self.queue[idx].dir.clone();
+        let url = self.queue[idx].url.clone();
+        let hash = self.queue[idx].checksum.clone();
+        let gid = self.queue[idx].gid.clone();
+        let r = match gid {
+            Some(g) => aria.unpause(&g),
+            None => match aria.add_uri(&url, &dir, hash.as_deref()) {
+                Ok(g) => {
+                    self.queue[idx].gid = Some(g);
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            },
+        };
+        match r {
+            Ok(()) => {
+                self.queue[idx].state = "downloading".into();
+                self.dirty = true;
+            }
+            Err(e) => self.say(format!("Start failed: {e:#}")),
+        }
+    }
+
+    fn pause_item(&mut self, idx: usize) {
+        if let (Some(aria), Some(g)) = (&self.aria, self.queue[idx].gid.clone()) {
+            match aria.pause(&g) {
+                Ok(()) => {
+                    self.queue[idx].state = "paused".into();
+                    self.dirty = true;
+                }
+                Err(e) => self.say(format!("Pause failed: {e:#}")),
+            }
+        }
+    }
+
+    fn remove_item(&mut self, idx: usize) {
+        if let (Some(aria), Some(g)) = (&self.aria, self.queue[idx].gid.clone()) {
+            let _ = aria.remove(&g);
+        }
+        if let Some(p) = &self.queue[idx].file_path {
+            let _ = std::fs::remove_file(format!("{p}.aria2"));
+        }
+        self.queue.remove(idx);
+        self.selected = None;
+        self.dirty = true;
+        self.say("Removed");
+    }
+
+    fn retry_item(&mut self, idx: usize) {
+        if let (Some(aria), Some(g)) = (&self.aria, self.queue[idx].gid.clone()) {
+            let _ = aria.remove(&g);
+        }
+        if let Some(p) = &self.queue[idx].file_path {
+            let _ = std::fs::remove_file(p);
+            let _ = std::fs::remove_file(format!("{p}.aria2"));
+        }
+        self.queue[idx].gid = None;
+        self.queue[idx].retry_count += 1;
+        self.queue[idx].state = "waiting".into();
+        self.start_item(idx);
+    }
+
+    fn tick(&mut self, ctx: &egui::Context) {
+        if self.last_tick.elapsed() < Duration::from_millis(1000) {
+            return;
+        }
+        self.last_tick = Instant::now();
+
+        // ---- poll aria2 status
+        if let Some(aria) = &self.aria {
+            for i in 0..self.queue.len() {
+                let Some(gid) = self.queue[i].gid.clone() else { continue };
+                let Ok(st) = aria.tell_status(&gid) else { continue };
+                let status = st.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                let done = st.get("completedLength").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                let total = st.get("totalLength").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                let speed = st.get("downloadSpeed").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                self.queue[i].progress = if total > 0.0 { (done / total) as f32 } else { 0.0 };
+                self.queue[i].speed = format!("{:.1} KB/s", speed / 1024.0);
+                if let Some(f) = st.get("files").and_then(|f| f.get(0)) {
+                    if let Some(p) = f.get("path").and_then(|p| p.as_str()) {
+                        self.queue[i].file_path = Some(p.to_string());
+                    }
+                }
+                match status {
+                    "active" => self.queue[i].state = "downloading".into(),
+                    "waiting" => {
+                        if self.queue[i].state != "scheduled" {
+                            self.queue[i].state = "waiting".into();
+                        }
+                    }
+                    "paused" => self.queue[i].state = "paused".into(),
+                    "complete" => {
+                        let cs = self.queue[i].checksum.clone();
+                        let fp = self.queue[i].file_path.clone();
+                        if self.queue[i].state != "verifying"
+                            && self.queue[i].state != "complete"
+                            && self.queue[i].state != "checksum-failed"
+                        {
+                            match (cs, fp) {
+                                (Some(exp), Some(path)) => {
+                                    self.queue[i].state = "verifying".into();
+                                    let id = self.queue[i].id;
+                                    let tx = self.hash_tx.clone();
+                                    std::thread::spawn(move || {
+                                        let ok = sha256_file(&path)
+                                            .map(|h| h == exp)
+                                            .unwrap_or(false);
+                                        let _ = tx.send((id, ok));
+                                    });
+                                }
+                                _ => self.queue[i].state = "complete".into(),
+                            }
+                        }
+                    }
+                    "error" => self.queue[i].state = "error".into(),
+                    _ => {}
+                }
+            }
+        }
+
+        // ---- checksum results
+        while let Ok((id, ok)) = self.hash_rx.try_recv() {
+            if let Some(it) = self.queue.iter_mut().find(|q| q.id == id) {
+                it.state = if ok { "complete".into() } else { "checksum-failed".into() };
+                self.dirty = true;
+            }
+        }
+
+        // ---- scheduler
+        let now = Local::now().time();
+        let mut should_run = false;
+        let mut any_scheduled = false;
+        for it in self.queue.iter_mut() {
+            let (Some(s), Some(e)) = (it.start_at.as_deref().and_then(parse_hhmm), it.stop_at.as_deref().and_then(parse_hhmm)) else { continue };
+            any_scheduled = true;
+            if in_window(now, s, e) {
+                should_run = true;
+                if it.state == "scheduled" || it.state == "waiting" {
+                    it.state = "scheduled".into();
+                }
+            } else if matches!(it.state.as_str(), "scheduled" | "downloading" | "paused") {
+                it.state = if it.daily { "scheduled".into() } else { "waiting".into() };
+            }
+        }
+        if any_scheduled {
+            if let Some(aria) = &self.aria {
+                if should_run {
+                    let _ = aria.unpause_all();
+                } else {
+                    let _ = aria.pause_all();
+                }
+            }
+        }
+
+        // ---- clipboard
+        if self.settings.clipboard {
+            if let Some(cb) = &mut self.clipboard {
+                if let Ok(t) = cb.get_text() {
+                    let t = t.trim().to_string();
+                    if t.starts_with("http") && t != self.last_clip && !self.new_url.contains(&t) {
+                        self.last_clip = t.clone();
+                        self.new_url = t.clone();
+                        self.say("URL captured from clipboard");
+                    }
+                }
+            }
+        }
+
+        // ---- finish action
+        if !self.queue.is_empty() && self.queue.iter().all(|q| q.is_terminal()) && !self.finish_done {
+            self.finish_done = true;
+            match self.settings.finish_action.as_str() {
+                "suspend" | "shutdown" => {
+                    self.pending_finish = Some((
+                        self.settings.finish_action.clone(),
+                        Instant::now() + Duration::from_secs(30),
+                    ));
+                }
+                _ => {
+                    let _ = notify_rust::Notification::new()
+                        .summary("qget")
+                        .body("All downloads finished")
+                        .show();
+                }
+            }
+        }
+
+        // ---- pending finish countdown
+        if let Some((action, deadline)) = self.pending_finish.clone() {
+            if Instant::now() >= deadline {
+                let _ = std::process::Command::new("systemctl").arg(action).spawn();
+                self.pending_finish = None;
+            }
+        }
+
+        if self.dirty {
+            save_queue(&self.queue);
+            self.dirty = false;
+        }
+        ctx.request_repaint_after(Duration::from_millis(500));
+    }
+}
+
+impl eframe::App for QgetApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.tick(&ctx);
+
+        egui::Panel::top("add").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("URL:");
+                ui.add(egui::TextEdit::singleline(&mut self.new_url).desired_width(380.0).hint_text("https://… (multiple lines allowed)"));
+                ui.label("SHA-256:");
+                ui.add(egui::TextEdit::singleline(&mut self.new_hash).desired_width(180.0).hint_text("optional"));
+                if ui.button("➕ Add").clicked() {
+                    self.add_urls();
+                }
+            });
+            ui.add_space(4.0);
+        });
+
+        egui::Panel::bottom("controls").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button("▶ Start").clicked() {
+                    if let Some(i) = self.selected { self.start_item(i); }
+                }
+                if ui.button("⏸ Pause").clicked() {
+                    if let Some(i) = self.selected { self.pause_item(i); }
+                }
+                if ui.button("⏹ Remove").clicked() {
+                    if let Some(i) = self.selected { self.remove_item(i); }
+                }
+                if ui.button("↻ Retry").clicked() {
+                    if let Some(i) = self.selected { self.retry_item(i); }
+                }
+                ui.separator();
+                let mut lim = self.settings.speed_limit_kb;
+                ui.label("Limit:");
+                if ui.add(egui::DragValue::new(&mut lim).range(0..=100000).suffix(" KB/s")).changed() {
+                    self.settings.speed_limit_kb = lim;
+                    if let Some(a) = &self.aria { let _ = a.set_speed_limit(lim); }
+                    save_settings(&self.settings);
+                }
+            });
+            ui.horizontal(|ui| {
+                if let Some(i) = self.selected {
+                    let it = &mut self.queue[i];
+                    ui.label("Schedule start:");
+                    let mut s = it.start_at.clone().unwrap_or_default();
+                    if ui.add(egui::TextEdit::singleline(&mut s).desired_width(50.0).hint_text("HH:MM")).changed() {
+                        it.start_at = if s.trim().is_empty() { None } else { Some(s) };
+                        self.dirty = true;
+                    }
+                    ui.label("stop:");
+                    let mut e = it.stop_at.clone().unwrap_or_default();
+                    if ui.add(egui::TextEdit::singleline(&mut e).desired_width(50.0).hint_text("HH:MM")).changed() {
+                        it.stop_at = if e.trim().is_empty() { None } else { Some(e) };
+                        self.dirty = true;
+                    }
+                    ui.checkbox(&mut it.daily, "daily");
+                } else {
+                    ui.label("Select a download to schedule it.");
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Finish:");
+                egui::ComboBox::from_id_salt("finish")
+                    .selected_text(&self.settings.finish_action)
+                    .show_ui(ui, |ui| {
+                        for a in ["notify", "suspend", "shutdown"] {
+                            ui.selectable_value(&mut self.settings.finish_action, a.to_string(), a);
+                        }
+                    });
+                ui.checkbox(&mut self.settings.clipboard, "Clipboard monitor");
+                if let Some((action, deadline)) = &self.pending_finish {
+                    let left = deadline.saturating_duration_since(Instant::now()).as_secs();
+                    ui.colored_label(Color32::RED, format!("{action} in {left}s"));
+                    if ui.button("Cancel").clicked() { self.pending_finish = None; }
+                }
+            });
+            if let Some((msg, at)) = &self.message {
+                if at.elapsed() < Duration::from_secs(6) {
+                    ui.colored_label(Color32::LIGHT_BLUE, msg);
+                }
+            }
+            if let Some(e) = &self.aria_error {
+                ui.colored_label(Color32::RED, format!("aria2: {e}"));
+            }
+            ui.add_space(4.0);
+        });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            if self.queue.is_empty() {
+                ui.centered_and_justified(|ui| {
+                    ui.label("No downloads. Paste a URL above and press Add.");
+                });
+                return;
+            }
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::Grid::new("queue").num_columns(6).striped(true).min_col_width(60.0).show(ui, |ui| {
+                    ui.strong("File"); ui.strong("State"); ui.strong("Progress"); ui.strong("Speed"); ui.strong("Checksum"); ui.strong("Schedule"); ui.end_row();
+                    for i in 0..self.queue.len() {
+                        let it = &self.queue[i];
+                        let name = it.file_path.as_deref().and_then(|p| p.rsplit('/').next()).unwrap_or(&it.url);
+                        let label = ui.selectable_label(self.selected == Some(i), name);
+                        if label.clicked() { self.selected = Some(i); }
+                        let state_color = match it.state.as_str() {
+                            "complete" => Color32::LIGHT_GREEN,
+                            "checksum-failed" | "error" => Color32::RED,
+                            "downloading" => Color32::LIGHT_BLUE,
+                            _ => Color32::GRAY,
+                        };
+                        ui.colored_label(state_color, &it.state);
+                        ui.add(egui::ProgressBar::new(it.progress).text(format!("{:.0}%", it.progress * 100.0)).desired_width(140.0));
+                        ui.label(&it.speed);
+                        let cs = match (&it.checksum, it.state.as_str()) {
+                            (None, _) => "–".to_string(),
+                            (Some(_), "complete") => "✅ OK".to_string(),
+                            (Some(_), "checksum-failed") => "❌ FAIL".to_string(),
+                            (Some(h), _) => format!("{}…", &h[..h.len().min(8)]),
+                        };
+                        ui.label(cs);
+                        let sch = match (&it.start_at, &it.stop_at) {
+                            (Some(s), Some(e)) => format!("{s}–{e}{}", if it.daily { " daily" } else { "" }),
+                            _ => "–".into(),
+                        };
+                        ui.label(sch);
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+    }
+
+    fn on_exit(&mut self) {
+        save_queue(&self.queue);
+        save_settings(&self.settings);
+    }
+}
