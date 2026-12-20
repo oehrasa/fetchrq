@@ -85,6 +85,7 @@ browser.downloads.onCreated.addListener(async (item) => {  try {
     await browser.storage.local.set({
       last: { url: item.url, result, at: Date.now() },
     });
+    bumpBadge();
   } catch (e) {
     console.error("qget connector:", e);
   }
@@ -146,3 +147,22 @@ async function pageChecksum(referrer, filename) {
     return null;
   }
 }
+
+async function bumpBadge() {
+  const { intercepted } = await browser.storage.local.get({ intercepted: 0 });
+  const n = intercepted + 1;
+  await browser.storage.local.set({ intercepted: n });
+  browser.action.setBadgeBackgroundColor({ color: "#2aa198" });
+  browser.action.setBadgeText({ text: String(n) });
+}
+
+browser.runtime.onMessage.addListener((msg) => {
+  if (msg && msg.cmd === "add" && msg.url) {
+    return call({ cmd: "add", url: msg.url })
+      .then((r) => {
+        bumpBadge();
+        return r;
+      })
+      .catch((e) => ({ ok: false, error: e.message }));
+  }
+});

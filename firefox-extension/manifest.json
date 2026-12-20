@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "qget connector",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Send downloads to qget and offer published SHA-256 checksums.",
   "browser_specific_settings": {
     "gecko": {
@@ -9,10 +9,19 @@
       "strict_min_version": "128.0"
     }
   },
-  "permissions": ["downloads", "nativeMessaging", "storage"],
-  "optional_host_permissions": ["*://*/*"],
+  "permissions": [
+    "downloads",
+    "nativeMessaging",
+    "storage",
+    "activeTab"
+  ],
+  "optional_host_permissions": [
+    "*://*/*"
+  ],
   "background": {
-    "scripts": ["background.js"]
+    "scripts": [
+      "background.js"
+    ]
   },
   "options_ui": {
     "page": "options.html",

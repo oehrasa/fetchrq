@@ -306,9 +306,12 @@ impl QgetApp {
         }
         let base = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
+            .map(|d| d.as_millis() as u64 * 1000)
             .unwrap_or(0);
         let hash = if self.new_hash.trim().is_empty() {
+            None
+        } else if urls.len() > 1 {
+            self.say("SHA-256 ignored: it applies to a single file, but several URLs were added");
             None
         } else {
             Some(self.new_hash.trim().to_lowercase())
@@ -881,7 +884,7 @@ impl QgetApp {
                     }
                     let id = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
+                        .map(|d| d.as_millis() as u64 * 1000)
                         .unwrap_or(0);
                     let it = QueueItem::new(
                         id,
@@ -1159,7 +1162,8 @@ impl QgetApp {
                     save = true;
                 }
                 ui.end_row();
-                ui.label("Connections");
+                ui.label("Connections")
+                    .on_hover_text("Applies to new downloads");
                 if ui
                     .add(egui::DragValue::new(&mut self.settings.connections).range(1..=32))
                     .changed()
@@ -1553,7 +1557,18 @@ impl eframe::App for QgetApp {
                                 if label.clicked() {
                                     self.selected = Some(i);
                                 }
-                                label.context_menu(|ui| open_actions(ui, path.as_deref()));
+                                let mut ask_remove = false;
+                                label.context_menu(|ui| {
+                                    open_actions(ui, path.as_deref());
+                                    ui.separator();
+                                    if ui.button("Remove…").clicked() {
+                                        ask_remove = true;
+                                    }
+                                });
+                                if ask_remove {
+                                    self.selected = Some(i);
+                                    self.confirm_remove = Some(self.queue[i].id);
+                                }
                                 let state_color = match state.as_str() {
                                     "complete" => Color32::LIGHT_GREEN,
                                     "checksum-failed" | "error" => Color32::RED,

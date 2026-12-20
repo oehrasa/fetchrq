@@ -1,7 +1,7 @@
 [Desktop Entry]
 Name=qget
 Comment=Download manager with scheduler and checksum verification
-Exec=/home/oehrasa/Projects/qget/target/release/qget
+Exec=qget
 Icon=document-save
 Terminal=false
 StartupNotify=true

@@ -54,3 +54,18 @@ browser.storage.local.get({ last: null }).then((s) => {
     out.textContent = `Last: ${s.last.url}\n${JSON.stringify(s.last.result)}`;
   }
 });
+
+document.getElementById("send").addEventListener("click", async () => {
+  const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+  if (!tab || !tab.url) {
+    out.textContent = "No active tab URL.";
+    return;
+  }
+  out.textContent = "Sending " + tab.url + " …";
+  try {
+    const r = await browser.runtime.sendMessage({ cmd: "add", url: tab.url });
+    out.textContent = "qget: " + JSON.stringify(r);
+  } catch (e) {
+    out.textContent = "Failed: " + e.message;
+  }
+});
