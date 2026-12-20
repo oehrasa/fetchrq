@@ -26,6 +26,15 @@ fn timing(label: &str) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Tab {
+    #[default]
+    Details,
+    Log,
+    Schedule,
+    Settings,
+}
+
 pub struct QgetApp {
     settings: Settings,
     queue: Vec<QueueItem>,
@@ -64,6 +73,7 @@ pub struct QgetApp {
     notifier: Arc<dyn Notifier>,
     window_visible: bool,
     quit_requested: bool,
+    tab: Tab,
 }
 
 impl QgetApp {
@@ -143,6 +153,7 @@ impl QgetApp {
             notifier,
             window_visible: true,
             quit_requested: false,
+            tab: Tab::Details,
         };
         timing("QgetApp::new done");
         app
@@ -787,6 +798,99 @@ impl QgetApp {
             self.dirty = false;
         }
     }
+
+    fn schedule_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(i) = self.selected else {
+            ui.label("Select a download to schedule it.");
+            return;
+        };
+        if i >= self.queue.len() {
+            return;
+        }
+        let mut changed = false;
+        {
+            let it = &mut self.queue[i];
+            ui.label("Start (HH:MM)");
+            let mut s = it.start_at.clone().unwrap_or_default();
+            if ui.add(egui::TextEdit::singleline(&mut s).hint_text("HH:MM")).changed() {
+                it.start_at = if s.trim().is_empty() { None } else { Some(s) };
+                changed = true;
+            }
+            ui.label("Stop (HH:MM)");
+            let mut e = it.stop_at.clone().unwrap_or_default();
+            if ui.add(egui::TextEdit::singleline(&mut e).hint_text("HH:MM")).changed() {
+                it.stop_at = if e.trim().is_empty() { None } else { Some(e) };
+                changed = true;
+            }
+            if ui.checkbox(&mut it.daily, "Repeat daily").changed() {
+                changed = true;
+            }
+        }
+        if changed {
+            self.dirty = true;
+        }
+        ui.separator();
+        ui.label("The scheduler runs while qget is open. Leave the times empty for no schedule.");
+    }
+
+    fn settings_ui(&mut self, ui: &mut egui::Ui) {
+        let mut save = false;
+        ui.label("Engine");
+        egui::Grid::new("engine_settings").num_columns(2).show(ui, |ui| {
+            ui.label("Speed limit (KB/s)");
+            let mut lim = self.settings.speed_limit_kb;
+            if ui.add(egui::DragValue::new(&mut lim).range(0..=100_000)).changed() {
+                self.settings.speed_limit_kb = lim;
+                if let Some(a) = &self.aria {
+                    let _ = a.set_speed_limit(lim);
+                }
+                save = true;
+            }
+            ui.end_row();
+            ui.label("Connections");
+            if ui.add(egui::DragValue::new(&mut self.settings.connections).range(1..=32)).changed() { save = true; }
+            ui.end_row();
+            ui.label("Split");
+            if ui.add(egui::DragValue::new(&mut self.settings.split).range(1..=32)).changed() { save = true; }
+            ui.end_row();
+            ui.label("Max tries");
+            if ui.add(egui::DragValue::new(&mut self.settings.max_tries).range(1..=100)).changed() { save = true; }
+            ui.end_row();
+            ui.label("Retry wait (s)");
+            if ui.add(egui::DragValue::new(&mut self.settings.retry_wait).range(1..=600)).changed() { save = true; }
+            ui.end_row();
+        });
+        ui.separator();
+        ui.label("Finish action when the queue drains");
+        for a in ["notify", "suspend", "shutdown"] {
+            if ui.radio_value(&mut self.settings.finish_action, a.to_string(), a).changed() {
+                save = true;
+            }
+        }
+        if ui.checkbox(&mut self.settings.clipboard, "Clipboard monitor").changed() { save = true; }
+        if ui.checkbox(&mut self.settings.auto_start, "Auto-start browser downloads").changed() { save = true; }
+        if ui.checkbox(&mut self.settings.debug_log, "aria2 debug log (next engine start)").changed() { save = true; }
+        ui.separator();
+        ui.label(format!("Download folder: {}", self.settings.download_dir));
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button("Verify verification log").clicked() {
+                match self.vlog.verify() {
+                    Ok(n) => self.say(format!("Verification log OK ({n} entries)")),
+                    Err(e) => self.say(format!("Verification log FAILED: {e}")),
+                }
+            }
+            if ui.button("Show log public key").clicked() {
+                if let Ok(k) = self.vlog.public_key() {
+                    self.say(format!("Log signing key: {k}"));
+                }
+            }
+        });
+        if save {
+            save_settings(&self.settings);
+        }
+    }
+
 }
 
 impl eframe::App for QgetApp {
@@ -800,23 +904,16 @@ impl eframe::App for QgetApp {
         self.handle_tray(&ctx);
         self.tick(&ctx);
 
-        egui::Panel::top("add").show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label("URL:");
-                ui.add(egui::TextEdit::singleline(&mut self.new_url).desired_width(380.0).hint_text("https://… (multiple lines allowed)"));
-                ui.label("SHA-256:");
-                ui.add(egui::TextEdit::singleline(&mut self.new_hash).desired_width(180.0).hint_text("optional"));
+        // ---- toolbar
+        egui::Panel::top("toolbar").show(ui, |ui| {
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.new_url).desired_width(280.0).hint_text("https://… (multiple lines allowed)"));
+                ui.add(egui::TextEdit::singleline(&mut self.new_hash).desired_width(130.0).hint_text("SHA-256 (optional)"));
                 if ui.button("➕ Add").clicked() {
                     self.add_urls();
                 }
-            });
-            ui.add_space(4.0);
-        });
-
-        egui::Panel::bottom("controls").show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
+                ui.separator();
                 if ui.button("▶ Start").clicked() {
                     if let Some(i) = self.selected { self.start_item(i); }
                 }
@@ -830,86 +927,96 @@ impl eframe::App for QgetApp {
                     if let Some(i) = self.selected { self.retry_item(i); }
                 }
                 ui.menu_button("Open ▾", |ui| {
-                    let path = self
-                        .selected
-                        .and_then(|i| self.queue.get(i))
-                        .and_then(|q| q.file_path.clone());
+                    let path = self.selected.and_then(|i| self.queue.get(i)).and_then(|q| q.file_path.clone());
                     open_actions(ui, path.as_deref());
                 });
                 ui.separator();
-                let mut lim = self.settings.speed_limit_kb;
-                ui.label("Limit:");
-                if ui.add(egui::DragValue::new(&mut lim).range(0..=100000).suffix(" KB/s")).changed() {
-                    self.settings.speed_limit_kb = lim;
-                    if let Some(a) = &self.aria { let _ = a.set_speed_limit(lim); }
-                    save_settings(&self.settings);
-                }
-            });
-            ui.horizontal(|ui| {
-                if let Some(i) = self.selected {
-                    let it = &mut self.queue[i];
-                    ui.label("Schedule start:");
-                    let mut s = it.start_at.clone().unwrap_or_default();
-                    if ui.add(egui::TextEdit::singleline(&mut s).desired_width(50.0).hint_text("HH:MM")).changed() {
-                        it.start_at = if s.trim().is_empty() { None } else { Some(s) };
-                        self.dirty = true;
-                    }
-                    ui.label("stop:");
-                    let mut e = it.stop_at.clone().unwrap_or_default();
-                    if ui.add(egui::TextEdit::singleline(&mut e).desired_width(50.0).hint_text("HH:MM")).changed() {
-                        it.stop_at = if e.trim().is_empty() { None } else { Some(e) };
-                        self.dirty = true;
-                    }
-                    ui.checkbox(&mut it.daily, "daily");
-                } else {
-                    ui.label("Select a download to schedule it.");
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("Finish:");
-                egui::ComboBox::from_id_salt("finish")
-                    .selected_text(&self.settings.finish_action)
-                    .show_ui(ui, |ui| {
-                        for a in ["notify", "suspend", "shutdown"] {
-                            ui.selectable_value(&mut self.settings.finish_action, a.to_string(), a);
+                if ui.button("⏵⏵ Start all").clicked() {
+                    if let Some(a) = &self.aria { let _ = a.unpause_all(); }
+                    for i in 0..self.queue.len() {
+                        if matches!(self.queue[i].state.as_str(), "waiting" | "paused" | "scheduled" | "error") {
+                            self.start_item(i);
                         }
-                    });
-                ui.checkbox(&mut self.settings.clipboard, "Clipboard monitor");
-                if ui.checkbox(&mut self.settings.auto_start, "Auto-start browser downloads").changed() {
-                    save_settings(&self.settings);
+                    }
                 }
-                if ui.checkbox(&mut self.settings.debug_log, "aria2 debug log (next start)").changed() {
-                    save_settings(&self.settings);
-                }
-                if let Some((action, deadline)) = &self.pending_finish {
-                    let left = deadline.saturating_duration_since(Instant::now()).as_secs();
-                    ui.colored_label(Color32::RED, format!("{action} in {left}s"));
-                    if ui.button("Cancel").clicked() { self.pending_finish = None; }
+                if ui.button("⏸⏸ Pause all").clicked() {
+                    if let Some(a) = &self.aria { let _ = a.pause_all(); }
+                    for it in &mut self.queue {
+                        if it.state == "downloading" { it.state = "paused".into(); }
+                    }
+                    self.dirty = true;
                 }
             });
-            if let Some((msg, at)) = &self.message {
-                if at.elapsed() < Duration::from_secs(6) {
-                    ui.colored_label(Color32::LIGHT_BLUE, msg);
-                }
-            }
-            if let Some(e) = &self.aria_error {
-                ui.colored_label(Color32::RED, format!("aria2: {e}"));
-            }
-            ui.add_space(4.0);
+            ui.add_space(3.0);
         });
 
+        // ---- status bar
+        egui::Panel::bottom("statusbar").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let active = self.queue.iter().filter(|q| q.state == "downloading").count();
+                let waiting = self.queue.iter().filter(|q| matches!(q.state.as_str(), "waiting" | "scheduled" | "paused")).count();
+                let done = self.queue.iter().filter(|q| q.state == "complete").count();
+                let speed: f64 = self.queue.iter().filter_map(|q| q.last_status.as_ref())
+                    .filter_map(|st| st.get("downloadSpeed"))
+                    .filter_map(|v| v.as_str())
+                    .filter_map(|s| s.parse::<f64>().ok())
+                    .sum();
+                ui.label(format!("{active} active · {waiting} waiting · {done} done · ↓ {:.1} KB/s", speed / 1024.0));
+                ui.separator();
+                if let Some((msg, at)) = &self.message {
+                    if at.elapsed() < Duration::from_secs(6) {
+                        ui.colored_label(Color32::LIGHT_BLUE, msg);
+                    }
+                }
+                if let Some(e) = &self.aria_error {
+                    ui.colored_label(Color32::RED, format!("engine: {e}"));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some((action, deadline)) = self.pending_finish.clone() {
+                        let left = deadline.saturating_duration_since(Instant::now()).as_secs();
+                        if ui.button("Cancel").clicked() { self.pending_finish = None; }
+                        ui.colored_label(Color32::RED, format!("{action} in {left}s"));
+                    }
+                    ui.label(format!("limit {} KB/s", self.settings.speed_limit_kb));
+                });
+            });
+        });
+
+        // ---- right side panel with tabs
+        egui::Panel::right("side_panel").resizable(true).default_size(380.0).show(ui, |ui| {
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                for (t, label) in [(Tab::Details, "Details"), (Tab::Log, "Log"), (Tab::Schedule, "Schedule"), (Tab::Settings, "Settings")] {
+                    if ui.selectable_label(self.tab == t, label).clicked() {
+                        self.tab = t;
+                    }
+                }
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
+                Tab::Details => match self.selected {
+                    Some(i) if i < self.queue.len() => self.details_ui(ui, i),
+                    _ => { ui.label("Select a download to see its details."); }
+                },
+                Tab::Log => self.logs_ui(ui),
+                Tab::Schedule => self.schedule_ui(ui),
+                Tab::Settings => self.settings_ui(ui),
+            });
+        });
+
+        // ---- queue
         egui::CentralPanel::default().show(ui, |ui| {
             if self.queue.is_empty() {
                 ui.centered_and_justified(|ui| {
-                    ui.label("No downloads. Paste a URL above and press Add.");
+                    ui.label("No downloads. Paste a URL above and press Add, or send one from Firefox.");
                 });
                 return;
             }
             egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                 egui::Grid::new("queue").num_columns(6).striped(true).min_col_width(60.0).show(ui, |ui| {
-                    ui.strong("File"); ui.strong("State"); ui.strong("Progress"); ui.strong("Speed"); ui.strong("Checksum"); ui.strong("Schedule"); ui.end_row();
+                    ui.strong("File"); ui.strong("State"); ui.strong("Progress"); ui.strong("Speed"); ui.strong("Checksum"); ui.end_row();
                     for i in 0..self.queue.len() {
-                        let (name, state, progress, speed, cs, sch, path) = {
+                        let (name, state, progress, speed, cs, path) = {
                             let it = &self.queue[i];
                             let name = it.file_path.as_deref().and_then(|p| p.rsplit('/').next()).unwrap_or(&it.url).to_string();
                             let cs = match (&it.checksum, it.state.as_str()) {
@@ -918,13 +1025,16 @@ impl eframe::App for QgetApp {
                                 (Some(_), "checksum-failed") => "❌ FAIL".to_string(),
                                 (Some(h), _) => format!("{}…", &h[..h.len().min(8)]),
                             };
-                            let sch = match (&it.start_at, &it.stop_at) {
-                                (Some(s), Some(e)) => format!("{s}–{e}{}", if it.daily { " daily" } else { "" }),
-                                _ => "–".into(),
-                            };
-                            (name, it.state.clone(), it.progress, it.speed.clone(), cs, sch, it.file_path.clone())
+                            (name, it.state.clone(), it.progress, it.speed.clone(), cs, it.file_path.clone())
                         };
-                        let label = ui.selectable_label(self.selected == Some(i), name);
+                        let short = if name.chars().count() > 52 {
+                            format!("{}…", name.chars().take(51).collect::<String>())
+                        } else {
+                            name.clone()
+                        };
+                        let label = ui
+                            .selectable_label(self.selected == Some(i), short)
+                            .on_hover_text(&name);
                         if label.clicked() { self.selected = Some(i); }
                         label.context_menu(|ui| open_actions(ui, path.as_deref()));
                         let state_color = match state.as_str() {
@@ -937,17 +1047,10 @@ impl eframe::App for QgetApp {
                         ui.add(egui::ProgressBar::new(progress).text(format!("{:.0}%", progress * 100.0)).desired_width(140.0));
                         ui.label(&speed);
                         ui.label(cs);
-                        ui.label(sch);
                         ui.end_row();
                     }
                 });
             });
-            if let Some(i) = self.selected {
-                if i < self.queue.len() {
-                    self.details_ui(ui, i);
-                }
-            }
-            self.logs_ui(ui);
         });
     }
 
