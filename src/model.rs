@@ -96,7 +96,9 @@ pub struct Settings {
     pub speed_limit_kb: u32, // 0 = unlimited
     pub max_tries: u32,
     pub retry_wait: u32,
-    pub finish_action: String, // notify | suspend | shutdown
+    pub finish_action: String, // notify | suspend | shutdown | command
+    /// Shell command run when the queue finishes (finish_action = "command").
+    pub finish_command: String,
     pub clipboard: bool,
     /// Start downloads sent by the browser connector immediately.
     pub auto_start: bool,
@@ -119,6 +121,7 @@ impl Default for Settings {
             max_tries: 5,
             retry_wait: 5,
             finish_action: "notify".into(),
+            finish_command: String::new(),
             clipboard: true,
             auto_start: true,
             debug_log: false,

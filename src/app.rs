@@ -26,6 +26,24 @@ fn timing(label: &str) {
     }
 }
 
+#[derive(Clone, Debug)]
+enum PendingAction {
+    Suspend,
+    Shutdown,
+    /// Run a shell command (post-download hook, e.g. oehsync).
+    Command(String),
+}
+
+impl PendingAction {
+    fn label(&self) -> String {
+        match self {
+            PendingAction::Suspend => "suspend".into(),
+            PendingAction::Shutdown => "shutdown".into(),
+            PendingAction::Command(c) => format!("run `{c}`"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 enum Tab {
     #[default]
@@ -75,7 +93,7 @@ pub struct QgetApp {
     ipc_rx: Receiver<crate::ipc::IpcMsg>,
     _ipc: Option<crate::ipc::IpcServer>,
     finish_done: bool,
-    pending_finish: Option<(String, Instant)>,
+    pending_finish: Option<(PendingAction, Instant)>,
     _lock: Option<std::fs::File>,
     dirty: bool,
     tray_tx: Sender<TrayAction>,
@@ -948,14 +966,19 @@ impl QgetApp {
         if !self.queue.is_empty() && self.queue.iter().all(|q| q.is_terminal()) && !self.finish_done
         {
             self.finish_done = true;
-            match self.settings.finish_action.as_str() {
-                "suspend" | "shutdown" => {
-                    self.pending_finish = Some((
-                        self.settings.finish_action.clone(),
-                        Instant::now() + Duration::from_secs(30),
-                    ));
+            let action = match self.settings.finish_action.as_str() {
+                "suspend" => Some(PendingAction::Suspend),
+                "shutdown" => Some(PendingAction::Shutdown),
+                "command" if !self.settings.finish_command.trim().is_empty() => Some(
+                    PendingAction::Command(self.settings.finish_command.trim().to_string()),
+                ),
+                _ => None,
+            };
+            match action {
+                Some(a) => {
+                    self.pending_finish = Some((a, Instant::now() + Duration::from_secs(30)));
                 }
-                _ => {
+                None => {
                     self.notifier.notify("qget", "All downloads finished");
                 }
             }
@@ -965,7 +988,19 @@ impl QgetApp {
         if let Some((action, deadline)) = self.pending_finish.clone()
             && Instant::now() >= deadline
         {
-            let _ = std::process::Command::new("systemctl").arg(action).spawn();
+            match action {
+                PendingAction::Suspend => {
+                    let _ = std::process::Command::new("systemctl")
+                        .arg("suspend")
+                        .spawn();
+                }
+                PendingAction::Shutdown => {
+                    let _ = std::process::Command::new("systemctl")
+                        .arg("poweroff")
+                        .spawn();
+                }
+                PendingAction::Command(cmd) => self.run_hook(&cmd),
+            }
             self.pending_finish = None;
         }
 
@@ -1002,6 +1037,40 @@ impl QgetApp {
         });
         self.aria_rx = Some(rx);
         self.say("Restarting engine…");
+    }
+
+    /// Run the post-download hook with context in the environment.
+    fn run_hook(&mut self, cmd: &str) {
+        let last = self.queue.iter().rev().find(|q| q.state == "complete");
+        let file = last.and_then(|q| q.file_path.clone()).unwrap_or_default();
+        let dir = std::path::Path::new(&file)
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let hash = last
+            .and_then(|q| q.verified_hash.clone())
+            .unwrap_or_default();
+        let log_path = crate::model::config_dir().join("hooks.log");
+        let mut c = std::process::Command::new("sh");
+        c.arg("-c")
+            .arg(cmd)
+            .env("QGET_LAST_FILE", &file)
+            .env("QGET_LAST_DIR", &dir)
+            .env("QGET_LAST_HASH", &hash)
+            .env("QGET_QUEUE_COUNT", self.queue.len().to_string());
+        if let Ok(f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            if let Ok(f2) = f.try_clone() {
+                c.stdout(f).stderr(f2);
+            }
+        }
+        match c.spawn() {
+            Ok(_) => self.say(format!("Hook started: {cmd} (log: {})", log_path.display())),
+            Err(e) => self.say(format!("Hook failed: {e}")),
+        }
     }
 
     fn schedule_ui(&mut self, ui: &mut egui::Ui) {
@@ -1098,13 +1167,29 @@ impl QgetApp {
             });
         ui.separator();
         ui.label("Finish action when the queue drains");
-        for a in ["notify", "suspend", "shutdown"] {
+        for a in ["notify", "suspend", "shutdown", "command"] {
             if ui
                 .radio_value(&mut self.settings.finish_action, a.to_string(), a)
                 .changed()
             {
                 save = true;
             }
+        }
+        if self.settings.finish_action == "command" {
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.settings.finish_command)
+                        .hint_text("shell command"),
+                )
+                .changed()
+            {
+                save = true;
+            }
+            if ui.button("Preset: oehsync fetch lyrics").clicked() {
+                self.settings.finish_command = "fetch-lyrics \"$QGET_LAST_DIR\"".into();
+                save = true;
+            }
+            ui.label("Env: QGET_LAST_FILE, QGET_LAST_DIR, QGET_LAST_HASH, QGET_QUEUE_COUNT");
         }
         if ui
             .checkbox(&mut self.settings.clipboard, "Clipboard monitor")
@@ -1343,7 +1428,7 @@ impl eframe::App for QgetApp {
                         if ui.button("Cancel").clicked() {
                             self.pending_finish = None;
                         }
-                        ui.colored_label(Color32::RED, format!("{action} in {left}s"));
+                        ui.colored_label(Color32::RED, format!("{} in {left}s", action.label()));
                     }
                     ui.label(format!("limit {} KB/s", self.settings.speed_limit_kb));
                 });
