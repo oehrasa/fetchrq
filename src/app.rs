@@ -35,8 +35,10 @@ pub struct QgetApp {
     last_tick: Instant,
     last_clip: String,
     clipboard: Option<arboard::Clipboard>,
-    hash_tx: Sender<(u64, bool)>,
-    hash_rx: Receiver<(u64, bool)>,
+    hash_tx: Sender<(u64, Option<String>)>,
+    hash_rx: Receiver<(u64, Option<String>)>,
+    resolve_tx: Sender<(u64, Option<(String, String)>)>,
+    resolve_rx: Receiver<(u64, Option<(String, String)>)>,
     finish_done: bool,
     pending_finish: Option<(String, Instant)>,
     _lock: Option<std::fs::File>,
@@ -64,6 +66,7 @@ impl QgetApp {
             }
         }
         let (hash_tx, hash_rx) = channel();
+        let (resolve_tx, resolve_rx) = channel();
         let lock = Self::take_lock();
         // Never start a second engine: another qget instance owns the lock.
         let (aria, aria_error, aria_rx) = if lock.is_none() {
@@ -97,6 +100,8 @@ impl QgetApp {
             clipboard: arboard::Clipboard::new().ok(),
             hash_tx,
             hash_rx,
+            resolve_tx,
+            resolve_rx,
             finish_done: false,
             pending_finish: None,
             _lock: lock,
@@ -200,6 +205,17 @@ impl QgetApp {
                 hash.clone(),
             ));
         }
+        // No hash given? Try to discover one from official APIs / sum files.
+        if hash.is_none() {
+            for it in self.queue.iter().rev().take(urls.len()) {
+                let (id, url) = (it.id, it.url.clone());
+                let tx = self.resolve_tx.clone();
+                std::thread::spawn(move || {
+                    let r = crate::checksum::resolve(&url);
+                    let _ = tx.send((id, r));
+                });
+            }
+        }
         let n = urls.len();
         self.new_url.clear();
         self.new_hash.clear();
@@ -223,7 +239,7 @@ impl QgetApp {
             let path = it.file_path.clone();
             let it = &mut self.queue[idx];
             if let Some(p) = &path {
-                let _ = std::fs::remove_file(p);
+                let _ = std::fs::remove_file(&p);
                 let _ = std::fs::remove_file(format!("{p}.aria2"));
             }
             if let (Some(g), Some(aria)) = (gid, &self.aria) {
@@ -314,8 +330,24 @@ impl QgetApp {
         if let (Some(aria), Some(g)) = (&self.aria, self.queue[idx].gid.clone()) {
             let _ = aria.remove(&g);
         }
-        if let Some(p) = &self.queue[idx].file_path {
-            let _ = std::fs::remove_file(p);
+        let partial = self.queue[idx].file_path.clone();
+        if let Some(p) = partial {
+            // Quarantine, never silently delete: keep the bad file for inspection.
+            let qdir = crate::model::config_dir().join("quarantine");
+            let _ = std::fs::create_dir_all(&qdir);
+            let name = std::path::Path::new(&p)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let target = qdir.join(format!(
+                "{}-{name}",
+                Local::now().format("%Y%m%d-%H%M%S")
+            ));
+            if std::fs::rename(&p, &target).is_err() {
+                let _ = std::fs::remove_file(&p);
+            } else {
+                self.say(format!("Bad file quarantined: {}", target.display()));
+            }
             let _ = std::fs::remove_file(format!("{p}.aria2"));
         }
         self.queue[idx].gid = None;
@@ -403,10 +435,10 @@ impl QgetApp {
                                     let id = self.queue[i].id;
                                     let tx = self.hash_tx.clone();
                                     std::thread::spawn(move || {
-                                        let ok = sha256_file(&path)
-                                            .map(|h| h == exp)
-                                            .unwrap_or(false);
-                                        let _ = tx.send((id, ok));
+                                        let ok_hash = sha256_file(&path)
+                                            .ok()
+                                            .filter(|h| *h == exp);
+                                        let _ = tx.send((id, ok_hash));
                                     });
                                 }
                                 _ => self.queue[i].state = "complete".into(),
@@ -420,20 +452,53 @@ impl QgetApp {
         }
 
         // ---- checksum results
-        while let Ok((id, ok)) = self.hash_rx.try_recv() {
-            if let Some(pos) = self.queue.iter().position(|q| q.id == id) {
-                if ok {
+        while let Ok((id, hash)) = self.hash_rx.try_recv() {
+            let Some(pos) = self.queue.iter().position(|q| q.id == id) else { continue };
+            match hash {
+                Some(h) => {
                     self.queue[pos].state = "complete".into();
-                } else if self.queue[pos].retry_count == 0 {
+                    let it = &self.queue[pos];
+                    let path = it.file_path.clone().unwrap_or_default();
+                    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    match crate::vlog::append_verified(&crate::model::config_dir(), &it.url, &path, size, &h) {
+                        Ok(()) => self.say("Verified - appended to the signed verification log"),
+                        Err(e) => self.say(format!("Verified, but log write failed: {e}")),
+                    }
+                }
+                None if self.queue[pos].retry_count == 0 => {
                     // one automatic retry from scratch: a bad partial is worthless
                     self.queue[pos].retry_count += 1;
                     self.say("Checksum failed - retrying once from scratch");
                     self.retry_item(pos);
-                } else {
-                    self.queue[pos].state = "checksum-failed".into();
                 }
-                self.dirty = true;
+                None => self.queue[pos].state = "checksum-failed".into(),
             }
+            self.dirty = true;
+        }
+
+        // ---- discovered checksums (from release APIs / sum files)
+        let mut messages: Vec<String> = Vec::new();
+        while let Ok((id, found)) = self.resolve_rx.try_recv() {
+            if let Some(it) = self.queue.iter_mut().find(|q| q.id == id) {
+                match found {
+                    Some((h, src)) if it.checksum.is_none() => {
+                        messages.push(format!(
+                            "Checksum found via {src}: {}…",
+                            &h[..12.min(h.len())]
+                        ));
+                        it.checksum = Some(h);
+                        self.dirty = true;
+                    }
+                    Some(_) => {}
+                    None => messages.push(format!(
+                        "No published checksum found for {} - it will NOT be verified",
+                        crate::checksum::filename_of(&it.url)
+                    )),
+                }
+            }
+        }
+        for m in messages {
+            self.say(m);
         }
 
         // ---- scheduler

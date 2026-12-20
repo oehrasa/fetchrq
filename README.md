@@ -12,6 +12,9 @@ Made to replace Persepolis's flaky scheduled downloads: pausing and removing alw
 - **Scheduler**: start at HH:MM, optional stop at HH:MM, optional daily repeat
 - Settings: connections, split, **speed limit**, **retry policy**
 - **SHA-256 verification** on completion, with `checksum-failed` badge and one-click retry
+- **Automatic checksum discovery** when you add a URL without a hash: GitHub Releases API digest, or standard `SHA256SUMS` / `<filename>.sha256` files next to the file
+- **Signed verification log**: every verified download is appended (ed25519-signed, hash-chained) to `~/.config/qget/verification.log.jsonl`; tampering breaks verification
+- **Quarantine**: a file that fails verification is kept in `~/.config/qget/quarantine/`, never silently deleted
 - **Clipboard monitor**: URL copied elsewhere is offered for adding
 - **Finish action** when the queue drains: notify (default), suspend, or shutdown (30 s cancellable countdown)
 - **Tray icon** (StatusNotifier): closing the window keeps qget running; menu has Show/Hide, Pause all, Resume all, Quit

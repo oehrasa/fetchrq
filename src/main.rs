@@ -1,13 +1,29 @@
 mod app;
 mod aria2;
+mod checksum;
 mod model;
 mod tray;
+mod vlog;
 
 use std::time::{Duration, Instant};
 
 fn main() -> eframe::Result {
     app::mark_start();
     let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--resolve") {
+        let url = args.get(pos + 1).cloned().unwrap_or_default();
+        match checksum::resolve(&url) {
+            Some((h, src)) => {
+                println!("sha256={h}");
+                println!("source={src}");
+                return eframe::Result::Ok(());
+            }
+            None => {
+                eprintln!("no published checksum found for {url}");
+                return eframe::Result::Err(eframe::Error::AppCreation(std::io::Error::other("no checksum").into()));
+            }
+        }
+    }
     if let Some(pos) = args.iter().position(|a| a == "--selftest") {
         let url = args.get(pos + 1).cloned().unwrap_or_default();
         let expected = args.get(pos + 2).cloned();
