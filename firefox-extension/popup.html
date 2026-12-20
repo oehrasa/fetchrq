@@ -3,13 +3,22 @@
 <head>
   <meta charset="utf-8" />
   <style>
-    body { font: 13px system-ui, sans-serif; margin: 10px; min-width: 300px; }
+    body { font: 13px system-ui, sans-serif; margin: 10px; min-width: 320px; }
+    label { display: block; margin: 4px 0; }
+    input[type="number"] { width: 70px; }
+    input[type="text"] { width: 100%; box-sizing: border-box; }
     #out { margin-top: 8px; white-space: pre-wrap; color: #333; }
     button { padding: 4px 10px; margin: 2px 0; }
+    hr { border: 0; border-top: 1px solid #ddd; margin: 8px 0; }
   </style>
 </head>
 <body>
   <h4 style="margin:4px 0">qget connector</h4>
+  <label><input type="checkbox" id="enabled" /> Intercept downloads</label>
+  <label>Minimum size: <input type="number" id="minSize" min="1" step="1" /> MB</label>
+  <label><input type="checkbox" id="unknown" /> Also intercept unknown sizes</label>
+  <label>Only these extensions: <input type="text" id="exts" placeholder=".iso,.zip,.tar.gz (empty = all)" /></label>
+  <hr />
   <button id="test">Test connection</button>
   <button id="grant">Enable page checksum detection</button>
   <div id="out"></div>

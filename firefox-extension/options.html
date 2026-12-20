@@ -4,16 +4,21 @@
   <meta charset="utf-8" />
   <title>qget connector settings</title>
   <style>
-    body { font: 14px system-ui, sans-serif; margin: 16px; max-width: 420px; }
+    body { font: 14px system-ui, sans-serif; margin: 16px; max-width: 460px; }
     label { display: block; margin: 10px 0; }
     input[type="number"] { width: 90px; }
+    input[type="text"] { width: 100%; box-sizing: border-box; }
     #status { margin-top: 12px; color: #555; }
   </style>
 </head>
 <body>
-  <h3>qget connector</h1>
+  <h3>qget connector</h3>
   <label><input type="checkbox" id="enabled" /> Intercept downloads into qget</label>
   <label>Minimum size (MB): <input type="number" id="minSize" min="1" step="1" /></label>
+  <label><input type="checkbox" id="unknown" /> Also intercept downloads whose size is unknown</label>
+  <label>Only intercept these extensions (comma separated, empty = all):
+    <input type="text" id="exts" placeholder=".iso,.zip,.tar.gz" />
+  </label>
   <div id="status"></div>
   <script src="options.js"></script>
 </body>

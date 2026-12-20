@@ -37,20 +37,32 @@ function call(msg, timeoutMs = 10000) {
 }
 
 browser.downloads.onCreated.addListener(async (item) => {  try {
-    const { enabled, minSize } = await browser.storage.local.get({
-      enabled: true,
-      minSize: 10 * 1024 * 1024,
-    });
+    const { enabled, minSize, interceptUnknown, extensions } =
+      await browser.storage.local.get({
+        enabled: true,
+        minSize: 10 * 1024 * 1024,
+        interceptUnknown: false,
+        extensions: "",
+      });
     if (!enabled || !/^https?:/.test(item.url)) return;
+
+    const filename = (item.filename || "").split(/[\\/]/).pop() || "";
+    const allowed = extensions
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (allowed.length) {
+      const lower = filename.toLowerCase();
+      if (!allowed.some((e) => lower.endsWith(e.startsWith(".") ? e : "." + e))) return;
+    }
 
     let size = item.fileSize > 0 ? item.fileSize : 0;
     if (!size) {
       const h = await call({ cmd: "head", url: item.url }).catch(() => null);
       size = h && h.ok ? h.size || 0 : 0;
     }
-    if (!size || size < minSize) return;
-
-    const filename = (item.filename || "").split(/[\\/]/).pop();
+    // Unknown size: only if the user asked for it.
+    if (size ? size < minSize : !interceptUnknown) return;
     const checksum = await pageChecksum(item.referrer, filename);
     await browser.downloads.cancel(item.id);
     const result = await call({ cmd: "add", url: item.url, filename, checksum });
