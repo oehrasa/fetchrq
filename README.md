@@ -32,6 +32,19 @@ cargo build --release
 ./target/release/qget
 ```
 
+## Firefox connector (optional)
+
+`firefox-extension/` holds the **qget connector** extension (id `qget@oehrasa.local`):
+Firefox downloads above a configurable size are cancelled and handed to qget,
+which also tries to discover the published checksum.
+
+```bash
+./scripts/install-firefox-host.sh     # registers the native-messaging host
+```
+
+Then load `firefox-extension/` in Firefox via `about:debugging` (temporary) or
+sign it unlisted on addons.mozilla.org.
+
 ## Headless self-test
 
 Starts aria2, downloads a URL, waits for completion and optionally verifies a SHA-256:

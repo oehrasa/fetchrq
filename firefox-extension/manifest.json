@@ -6,7 +6,7 @@
   "browser_specific_settings": {
     "gecko": {
       "id": "qget@oehrasa.local",
-      "strict_min_version": "115.0"
+      "strict_min_version": "128.0"
     }
   },
   "permissions": ["downloads", "nativeMessaging", "storage"],
