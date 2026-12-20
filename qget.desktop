@@ -4,5 +4,7 @@ Comment=Download manager with scheduler and checksum verification
 Exec=/home/oehrasa/Projects/qget/target/release/qget
 Icon=document-save
 Terminal=false
+StartupNotify=true
+StartupWMClass=qget
 Type=Application
 Categories=Network;FileTransfer;Qt;

@@ -6,6 +6,8 @@ pub enum TrayAction {
     PauseAll,
     ResumeAll,
     Quit,
+    /// Sent once by the tray thread: true if the tray icon was created.
+    Available(bool),
 }
 
 pub struct QgetTray {

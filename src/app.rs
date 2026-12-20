@@ -3,11 +3,25 @@ use crate::model::{
     in_window, load_queue, load_settings, parse_hhmm, save_queue, save_settings, sha256_file,
     QueueItem, Settings,
 };
-use crate::tray::{QgetTray, TrayAction};
+use crate::tray::TrayAction;
 use chrono::Local;
-use egui::{Color32, RichText};
+use egui::Color32;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static START: OnceLock<Instant> = OnceLock::new();
+
+pub fn mark_start() {
+    let _ = START.set(Instant::now());
+}
+
+fn timing(label: &str) {
+    if std::env::var_os("QGET_TIMING").is_some() {
+        let ms = START.get().map(|t| t.elapsed().as_millis()).unwrap_or(0);
+        eprintln!("[qget timing] {label}: {ms} ms since start");
+    }
+}
 
 pub struct QgetApp {
     settings: Settings,
@@ -29,13 +43,16 @@ pub struct QgetApp {
     dirty: bool,
     tray_tx: Sender<TrayAction>,
     tray_rx: Receiver<TrayAction>,
-    tray_handle: Option<ksni::blocking::Handle<QgetTray>>,
+    tray_spawned: bool,
+    tray_available: bool,
+    aria_rx: Option<Receiver<Result<Aria2, String>>>,
     window_visible: bool,
     quit_requested: bool,
 }
 
 impl QgetApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+        timing("ui initialized (eframe is up)");
         let settings = load_settings();
         let mut queue = load_queue();
         // downloads from a previous run can't be reconciled to a live gid reliably
@@ -47,24 +64,24 @@ impl QgetApp {
         let (hash_tx, hash_rx) = channel();
         let lock = Self::take_lock();
         // Never start a second engine: another qget instance owns the lock.
-        let (aria, aria_error) = if lock.is_none() {
+        let (aria, aria_error, aria_rx) = if lock.is_none() {
             (
                 None,
                 Some("qget is already running (another instance holds the lock).".to_string()),
+                None,
             )
         } else {
-            match Aria2::start(&settings) {
-                Ok(a) => (Some(a), None),
-                Err(e) => (None, Some(format!("{e:#}"))),
-            }
+            // Start the engine off the UI thread so the window shows immediately.
+            let (tx, rx) = channel();
+            let s = settings.clone();
+            std::thread::spawn(move || {
+                let r = Aria2::start(&s).map_err(|e| format!("{e:#}"));
+                let _ = tx.send(r);
+            });
+            (None, None, Some(rx))
         };
         let (tray_tx, tray_rx) = channel();
-        let tray_handle = if lock.is_some() {
-            crate::tray::spawn(tray_tx.clone())
-        } else {
-            None
-        };
-        Self {
+        let app = Self {
             settings,
             queue,
             aria,
@@ -84,10 +101,14 @@ impl QgetApp {
             dirty: false,
             tray_tx,
             tray_rx,
-            tray_handle,
+            tray_spawned: false,
+            tray_available: false,
+            aria_rx,
             window_visible: true,
             quit_requested: false,
-        }
+        };
+        timing("QgetApp::new done");
+        app
     }
 
     fn handle_tray(&mut self, ctx: &egui::Context) {
@@ -116,6 +137,10 @@ impl QgetApp {
                         let _ = aria.unpause_all();
                     }
                 }
+                TrayAction::Available(ok) => {
+                    self.tray_available = ok;
+                    timing(if ok { "tray ready" } else { "tray unavailable" });
+                }
                 TrayAction::Quit => {
                     self.quit_requested = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -124,7 +149,7 @@ impl QgetApp {
         }
         // Closing the window hides to tray (unless there is no tray or we're quitting).
         if ctx.input(|i| i.viewport().close_requested()) && !self.quit_requested {
-            if self.tray_handle.is_some() {
+            if self.tray_available {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 self.window_visible = false;
@@ -181,7 +206,10 @@ impl QgetApp {
     }
 
     fn start_item(&mut self, idx: usize) {
-        let Some(aria) = &self.aria else { return };
+        let Some(aria) = &self.aria else {
+            self.say("Engine is still starting…");
+            return;
+        };
         let dir = self.queue[idx].dir.clone();
         let url = self.queue[idx].url.clone();
         let hash = self.queue[idx].checksum.clone();
@@ -249,6 +277,39 @@ impl QgetApp {
             return;
         }
         self.last_tick = Instant::now();
+
+        // ---- deferred tray spawn (keeps D-Bus work off the startup path)
+        if !self.tray_spawned && self._lock.is_some() {
+            self.tray_spawned = true;
+            let tx = self.tray_tx.clone();
+            std::thread::spawn(move || match crate::tray::spawn(tx.clone()) {
+                Some(_handle) => {
+                    let _ = tx.send(TrayAction::Available(true));
+                    loop {
+                        std::thread::park();
+                    }
+                }
+                None => {
+                    let _ = tx.send(TrayAction::Available(false));
+                }
+            });
+        }
+
+        // ---- engine startup result from the background thread
+        if let Some(rx) = self.aria_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(a)) => {
+                    self.aria = Some(a);
+                    self.aria_error = None;
+                    timing("aria2 RPC ready");
+                }
+                Ok(Err(e)) => self.aria_error = Some(e),
+                Err(std::sync::mpsc::TryRecvError::Empty) => self.aria_rx = Some(rx),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.aria_error = Some("engine startup thread died".into())
+                }
+            }
+        }
 
         // ---- poll aria2 status
         if let Some(aria) = &self.aria {

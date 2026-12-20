@@ -45,6 +45,9 @@ Starts aria2, downloads a URL, waits for completion and optionally verifies a SH
 | `~/.config/qget/queue.json` | download queue |
 | `~/.config/qget/aria2.session` | aria2 resume session |
 
+Startup timing can be inspected with `QGET_TIMING=1 qget` (prints eframe init,
+tray and aria2 RPC timings to stderr).
+
 ## Known limitations
 
 - No torrents/magnets (HTTP/FTP only)

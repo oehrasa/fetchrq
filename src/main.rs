@@ -6,6 +6,7 @@ mod tray;
 use std::time::{Duration, Instant};
 
 fn main() -> eframe::Result {
+    app::mark_start();
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--selftest") {
         let url = args.get(pos + 1).cloned().unwrap_or_default();
