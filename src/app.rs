@@ -101,8 +101,6 @@ pub struct QgetApp {
     tray_spawned: bool,
     tray_available: bool,
     aria_rx: Option<Receiver<Result<Box<dyn DownloadEngine>, String>>>,
-    /// Last window state applied to the engine (so pause/unpause happen only on transitions).
-    sched_active: Option<bool>,
     /// Browser-added items waiting for the engine to come up.
     pending_start: Vec<u64>,
     checksum_source: Arc<dyn ChecksumSource>,
@@ -117,6 +115,8 @@ pub struct QgetApp {
     confirm_remove: Option<u64>,
     total_speed: f64,
     last_save: Instant,
+    dedupe_tx: Sender<(u64, Option<String>)>,
+    dedupe_rx: Receiver<(u64, Option<String>)>,
 }
 
 impl QgetApp {
@@ -137,6 +137,7 @@ impl QgetApp {
         }
         let (hash_tx, hash_rx) = channel();
         let (resolve_tx, resolve_rx) = channel();
+        let (dedupe_tx, dedupe_rx) = channel();
         let lock = Self::take_lock();
         // Never start a second engine: another qget instance owns the lock.
         let (aria, aria_error, aria_rx) = if lock.is_none() {
@@ -194,7 +195,6 @@ impl QgetApp {
             tray_spawned: false,
             tray_available: false,
             aria_rx,
-            sched_active: None,
             pending_start: Vec::new(),
             checksum_source,
             vlog,
@@ -206,6 +206,8 @@ impl QgetApp {
             confirm_remove: None,
             total_speed: 0.0,
             last_save: Instant::now() - Duration::from_secs(5),
+            dedupe_tx,
+            dedupe_rx,
         };
         timing("QgetApp::new done");
         app
@@ -337,7 +339,10 @@ impl QgetApp {
     /// refuse to resume if the remote file changed (partial data is then junk).
     fn validate_remote(&mut self, idx: usize) -> Result<(), String> {
         let url = self.queue[idx].url.clone();
-        let (size, etag, lm) = crate::aria2::head_remote(&url)?;
+        // Some servers refuse HEAD: then we simply have no metadata to compare.
+        let Ok((size, etag, lm)) = crate::aria2::head_remote(&url) else {
+            return Ok(());
+        };
         let it = &self.queue[idx];
         let changed = crate::model::remote_changed(
             &(it.remote_size, it.etag.clone(), it.last_modified.clone()),
@@ -372,62 +377,23 @@ impl QgetApp {
         Ok(())
     }
 
-    /// If a local file with the expected size+hash already exists under the
-    /// item's folder, reuse it instead of downloading again.
+    /// Kick off the dedupe scan on a worker thread (never on the UI thread).
+    /// Returns true when the item was handed to the worker.
     fn find_existing(&mut self, idx: usize) -> bool {
-        let (hash, size, dir) = {
+        let (hash, size, dir, id) = {
             let it = &self.queue[idx];
-            (it.checksum.clone(), it.remote_size, it.dir.clone())
+            (it.checksum.clone(), it.remote_size, it.dir.clone(), it.id)
         };
         let (Some(hash), Some(size)) = (hash, size) else {
             return false;
         };
-        let mut stack = vec![std::path::PathBuf::from(&dir)];
-        let mut candidates = 0;
-        while let Some(d) = stack.pop() {
-            let Ok(rd) = std::fs::read_dir(&d) else {
-                continue;
-            };
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    if stack.len() < 200 {
-                        stack.push(p);
-                    }
-                    continue;
-                }
-                let Ok(md) = e.metadata() else { continue };
-                if md.len() != size {
-                    continue;
-                }
-                candidates += 1;
-                if candidates > 20 {
-                    return false; // bounded work: stop looking
-                }
-                let Ok(h) = crate::model::sha256_file(&p.to_string_lossy()) else {
-                    continue;
-                };
-                if h == hash {
-                    let name = p
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    let it = &mut self.queue[idx];
-                    it.file_path = Some(p.to_string_lossy().to_string());
-                    it.verified_hash = Some(h);
-                    it.state = "complete".into();
-                    it.progress = 1.0;
-                    self.dirty = true;
-                    self.say(format!(
-                        "Already present locally: {name} - skipped download"
-                    ));
-                    self.notifier
-                        .notify("qget", &format!("Already present: {name}"));
-                    return true;
-                }
-            }
-        }
-        false
+        self.queue[idx].state = "checking".into();
+        let tx = self.dedupe_tx.clone();
+        std::thread::spawn(move || {
+            let found = scan_for_existing(&dir, size, &hash);
+            let _ = tx.send((id, found));
+        });
+        true
     }
 
     fn start_item(&mut self, idx: usize) {
@@ -447,10 +413,18 @@ impl QgetApp {
             let _ = e;
         }
         // Content-addressed dedupe: don't fetch what we already have.
+        // The scan runs on a worker thread (result handled in tick()).
         if self.queue[idx].gid.is_none() && self.find_existing(idx) {
             return;
         }
-        let aria = self.aria.as_ref().unwrap();
+        self.start_item_now(idx);
+    }
+
+    /// The actual engine call, without checks (already validated/scan done).
+    fn start_item_now(&mut self, idx: usize) {
+        let Some(aria) = self.aria.as_ref() else {
+            return;
+        };
         let dir = self.queue[idx].dir.clone();
         let url = self.queue[idx].url.clone();
         let hash = self.queue[idx].checksum.clone();
@@ -790,8 +764,47 @@ impl QgetApp {
                                 }
                             }
                         }
-                        "error" => self.queue[i].state = "error".into(),
-                        _ => {}
+                        "error" => {
+                            let code = st.get("errorCode").and_then(|v| v.as_str()).unwrap_or("");
+                            if code == "32" {
+                                // aria2's own checksum check failed: same handling
+                                // as our verifier (quarantine + one retry).
+                                let cs = self.queue[i].checksum.clone();
+                                let fp = self.queue[i].file_path.clone();
+                                let id = self.queue[i].id;
+                                let tx = self.hash_tx.clone();
+                                if let (Some(exp), Some(path)) = (cs, fp) {
+                                    self.queue[i].state = "verifying".into();
+                                    std::thread::spawn(move || {
+                                        let ok_hash = sha256_file(&path).ok().filter(|h| *h == exp);
+                                        let _ = tx.send((id, ok_hash));
+                                    });
+                                } else {
+                                    self.queue[i].state = "checksum-failed".into();
+                                }
+                            } else {
+                                self.queue[i].state = "error".into();
+                            }
+                        }
+                        "" => {
+                            // gid unknown (e.g. aria2 restarted without its session):
+                            // don't leave the item stuck forever.
+                            self.queue[i].status_failures += 1;
+                            if self.queue[i].status_failures >= 3 {
+                                self.queue[i].gid = None;
+                                self.queue[i].status_failures = 0;
+                                if !matches!(
+                                    self.queue[i].state.as_str(),
+                                    "complete" | "checksum-failed" | "error"
+                                ) {
+                                    self.queue[i].state = "waiting".into();
+                                }
+                                self.dirty = true;
+                            }
+                        }
+                        _ => {
+                            self.queue[i].status_failures = 0;
+                        }
                     }
                 }
             }
@@ -819,7 +832,6 @@ impl QgetApp {
                 }
                 None if self.queue[pos].retry_count == 0 => {
                     // one automatic retry from scratch: a bad partial is worthless
-                    self.queue[pos].retry_count += 1;
                     self.say("Checksum failed - retrying once from scratch");
                     self.retry_item(pos);
                 }
@@ -897,24 +909,50 @@ impl QgetApp {
             }
         }
 
-        // ---- scheduler
-        let now = Local::now().time();
-        let mut should_run = false;
-        let mut any_scheduled = false;
-        let mut to_start: Vec<usize> = Vec::new();
-        for i in 0..self.queue.len() {
-            let it = &mut self.queue[i];
-            let (Some(s), Some(e)) = (
-                it.start_at.as_deref().and_then(parse_hhmm),
-                it.stop_at.as_deref().and_then(parse_hhmm),
-            ) else {
+        // ---- dedupe scan results (worker thread, keeps the UI responsive)
+        while let Ok((id, found)) = self.dedupe_rx.try_recv() {
+            let Some(idx) = self.queue.iter().position(|q| q.id == id) else {
                 continue;
             };
-            any_scheduled = true;
-            if in_window(now, s, e) {
-                should_run = true;
-                // Only untouched items start automatically: never restart an
-                // errored item (e.g. remote changed) or one the user paused.
+            match found {
+                Some(path) => {
+                    let hash = self.queue[idx].checksum.clone().unwrap_or_default();
+                    let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+                    self.queue[idx].file_path = Some(path);
+                    self.queue[idx].verified_hash = Some(hash);
+                    self.queue[idx].state = "complete".into();
+                    self.queue[idx].progress = 1.0;
+                    self.dirty = true;
+                    self.say(format!(
+                        "Already present locally: {name} - skipped download"
+                    ));
+                    self.notifier
+                        .notify("qget", &format!("Already present: {name}"));
+                }
+                None => self.start_item_now(idx),
+            }
+        }
+
+        // ---- scheduler
+        // Start/stop only the items we manage; never pause_all/unpause_all,
+        // which would override downloads the user paused by hand.
+        let now = Local::now().time();
+        let mut to_start: Vec<usize> = Vec::new();
+        let mut to_stop: Vec<usize> = Vec::new();
+        for i in 0..self.queue.len() {
+            let it = &mut self.queue[i];
+            let start = it.start_at.as_deref().and_then(parse_hhmm);
+            let stop = it.stop_at.as_deref().and_then(parse_hhmm);
+            if start.is_none() && stop.is_none() {
+                continue;
+            }
+            let in_win = match (start, stop) {
+                (Some(s), Some(e)) => in_window(now, s, e),
+                (Some(s), None) => now >= s,
+                (None, Some(e)) => now < e,
+                (None, None) => false,
+            };
+            if in_win {
                 if matches!(it.state.as_str(), "scheduled" | "waiting") {
                     it.state = "scheduled".into();
                     to_start.push(i);
@@ -925,26 +963,16 @@ impl QgetApp {
                 } else {
                     "waiting".into()
                 };
+                to_stop.push(i);
             }
         }
-        if any_scheduled {
-            let target = Some(should_run);
-            // Pause/unpause only when the window state changes, so a manual
-            // pause is not undone by the next tick.
-            if self.sched_active != target {
-                self.sched_active = target;
-                if let Some(aria) = &self.aria {
-                    if should_run {
-                        let _ = aria.unpause_all();
-                    } else {
-                        let _ = aria.pause_all();
-                    }
-                }
+        for i in to_stop {
+            if self.queue[i].gid.is_some() {
+                self.pause_item(i);
             }
         }
-        // Actually add scheduled items to the engine once the window is open.
-        for i in to_start {
-            if self.aria.is_some() {
+        if self.aria.is_some() {
+            for i in to_start {
                 self.start_item(i);
             }
         }
@@ -1062,10 +1090,9 @@ impl QgetApp {
             .create(true)
             .append(true)
             .open(&log_path)
+            && let Ok(f2) = f.try_clone()
         {
-            if let Ok(f2) = f.try_clone() {
-                c.stdout(f).stderr(f2);
-            }
+            c.stdout(f).stderr(f2);
         }
         match c.spawn() {
             Ok(_) => self.say(format!("Hook started: {cmd} (log: {})", log_path.display())),
@@ -1633,4 +1660,39 @@ mod ui_tests {
         }
         assert_eq!(Tab::from_str("nonsense"), Tab::Details);
     }
+}
+
+/// Look for a local file with the expected size and SHA-256.
+/// Bounded: max 200 folders queued, max 20 size-matching candidates hashed.
+fn scan_for_existing(dir: &str, size: u64, hash: &str) -> Option<String> {
+    let mut stack = vec![std::path::PathBuf::from(dir)];
+    let mut candidates = 0;
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if stack.len() < 200 {
+                    stack.push(p);
+                }
+                continue;
+            }
+            let Ok(md) = e.metadata() else { continue };
+            if md.len() != size {
+                continue;
+            }
+            candidates += 1;
+            if candidates > 20 {
+                return None;
+            }
+            if let Ok(h) = crate::model::sha256_file(&p.to_string_lossy())
+                && h == hash
+            {
+                return Some(p.to_string_lossy().to_string());
+            }
+        }
+    }
+    None
 }

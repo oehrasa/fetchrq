@@ -10,7 +10,12 @@ pub type RemoteMeta = (Option<u64>, Option<String>, Option<String>);
 /// Ask the server for the size/ETag/Last-Modified of a URL. Used to verify a
 /// resumed download still refers to the same file.
 pub fn head_remote(url: &str) -> Result<RemoteMeta, String> {
-    let agent = ureq::Agent::new_with_defaults();
+    // Bound the wait: HEAD must never freeze the caller for long.
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_secs(8)))
+            .build(),
+    );
     let resp = agent.head(url).call().map_err(|e| e.to_string())?;
     let h = resp.headers();
     let get = |name: &str| {

@@ -64,8 +64,24 @@ browser.downloads.onCreated.addListener(async (item) => {  try {
     // Unknown size: only if the user asked for it.
     if (size ? size < minSize : !interceptUnknown) return;
     const checksum = await pageChecksum(item.referrer, filename);
-    await browser.downloads.cancel(item.id);
-    const result = await call({ cmd: "add", url: item.url, filename, checksum });
+    // Ask qget first: only cancel the browser download once qget accepted it,
+    // otherwise a broken native host would silently lose the download.
+    let result;
+    try {
+      result = await call({ cmd: "add", url: item.url, filename, checksum });
+    } catch (e) {
+      console.warn("qget unreachable, keeping the browser download:", e);
+      return;
+    }
+    if (!result || !result.ok) {
+      console.warn("qget refused the download, keeping the browser one:", result);
+      return;
+    }
+    try {
+      await browser.downloads.cancel(item.id);
+    } catch (e) {
+      console.warn("could not cancel the browser download:", e);
+    }
     await browser.storage.local.set({
       last: { url: item.url, result, at: Date.now() },
     });

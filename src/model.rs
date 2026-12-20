@@ -43,12 +43,14 @@ pub struct QueueItem {
     pub progress: f32,
     #[serde(skip)]
     pub speed: String,
-    #[serde(skip)]
+    #[serde(default)]
     pub file_path: Option<String>,
     #[serde(skip)]
     pub last_status: Option<serde_json::Value>,
-    #[serde(skip)]
+    #[serde(default)]
     pub verified_hash: Option<String>,
+    #[serde(skip)]
+    pub status_failures: u32,
 }
 
 fn default_state() -> String {
@@ -76,6 +78,7 @@ impl QueueItem {
             file_path: None,
             last_status: None,
             verified_hash: None,
+            status_failures: 0,
         }
     }
 
