@@ -4,9 +4,12 @@ use crate::model::{
     QueueItem, Settings,
 };
 use crate::tray::TrayAction;
+use crate::engine::DownloadEngine;
+use crate::services::{ChecksumSource, Notifier, VerificationLog};
 use chrono::Local;
 use egui::Color32;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,7 +29,7 @@ fn timing(label: &str) {
 pub struct QgetApp {
     settings: Settings,
     queue: Vec<QueueItem>,
-    aria: Option<Aria2>,
+    aria: Option<Box<dyn DownloadEngine>>,
     aria_error: Option<String>,
     new_url: String,
     new_hash: String,
@@ -49,11 +52,14 @@ pub struct QgetApp {
     tray_rx: Receiver<TrayAction>,
     tray_spawned: bool,
     tray_available: bool,
-    aria_rx: Option<Receiver<Result<Aria2, String>>>,
+    aria_rx: Option<Receiver<Result<Box<dyn DownloadEngine>, String>>>,
     /// Last window state applied to the engine (so pause/unpause happen only on transitions).
     sched_active: Option<bool>,
     /// Browser-added items waiting for the engine to come up.
     pending_start: Vec<u64>,
+    checksum_source: Arc<dyn ChecksumSource>,
+    vlog: Arc<dyn VerificationLog>,
+    notifier: Arc<dyn Notifier>,
     window_visible: bool,
     quit_requested: bool,
 }
@@ -84,13 +90,16 @@ impl QgetApp {
             let (tx, rx) = channel();
             let s = settings.clone();
             std::thread::spawn(move || {
-                let r = Aria2::start(&s).map_err(|e| format!("{e:#}"));
+                let r = Aria2::start(&s)
+                    .map(|a| Box::new(a) as Box<dyn DownloadEngine>)
+                    .map_err(|e| format!("{e:#}"));
                 let _ = tx.send(r);
             });
             (None, None, Some(rx))
         };
         let (tray_tx, tray_rx) = channel();
         let (ipc_tx, ipc_rx) = channel();
+        let (checksum_source, vlog, notifier) = crate::services::default_services();
         let ipc = if lock.is_some() {
             crate::ipc::IpcServer::start(ipc_tx)
         } else {
@@ -125,6 +134,9 @@ impl QgetApp {
             aria_rx,
             sched_active: None,
             pending_start: Vec::new(),
+            checksum_source,
+            vlog,
+            notifier,
             window_visible: true,
             quit_requested: false,
         };
@@ -191,8 +203,9 @@ impl QgetApp {
 
     fn spawn_resolve(&self, id: u64, url: String) {
         let tx = self.resolve_tx.clone();
+        let source = self.checksum_source.clone();
         std::thread::spawn(move || {
-            let r = crate::checksum::resolve(&url);
+            let r = source.resolve(&url);
             let _ = tx.send((id, r));
         });
     }
@@ -539,7 +552,7 @@ impl QgetApp {
                     let it = &self.queue[pos];
                     let path = it.file_path.clone().unwrap_or_default();
                     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                    match crate::vlog::append_verified(&crate::model::config_dir(), &it.url, &path, size, &h) {
+                    match self.vlog.append(&it.url, &path, size, &h) {
                         Ok(()) => self.say("Verified - appended to the signed verification log"),
                         Err(e) => self.say(format!("Verified, but log write failed: {e}")),
                     }
@@ -696,10 +709,7 @@ impl QgetApp {
                     ));
                 }
                 _ => {
-                    let _ = notify_rust::Notification::new()
-                        .summary("qget")
-                        .body("All downloads finished")
-                        .show();
+                    self.notifier.notify("qget", "All downloads finished");
                 }
             }
         }

@@ -1,8 +1,10 @@
 mod app;
 mod aria2;
 mod checksum;
+mod engine;
 mod ipc;
 mod model;
+mod services;
 mod tray;
 mod vlog;
 

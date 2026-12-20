@@ -181,3 +181,37 @@ impl Drop for Aria2 {
         let _ = self.child.wait();
     }
 }
+
+// ---- engine traits (the UI only sees these) -------------------------------
+impl crate::engine::EngineControl for Aria2 {
+    fn add_uri(&self, url: &str, dir: &str, checksum: Option<&str>) -> Result<String> {
+        Aria2::add_uri(self, url, dir, checksum)
+    }
+    fn pause(&self, gid: &str) -> Result<()> {
+        Aria2::pause(self, gid)
+    }
+    fn unpause(&self, gid: &str) -> Result<()> {
+        Aria2::unpause(self, gid)
+    }
+    fn remove(&self, gid: &str) -> Result<()> {
+        Aria2::remove(self, gid)
+    }
+    fn pause_all(&self) -> Result<()> {
+        Aria2::pause_all(self)
+    }
+    fn unpause_all(&self) -> Result<()> {
+        Aria2::unpause_all(self)
+    }
+    fn set_speed_limit(&self, kb_per_s: u32) -> Result<()> {
+        Aria2::set_speed_limit(self, kb_per_s)
+    }
+}
+
+impl crate::engine::EngineStatus for Aria2 {
+    fn tell_status(&self, gid: &str) -> Result<Value> {
+        Aria2::tell_status(self, gid)
+    }
+    fn global_stat(&self) -> Result<Value> {
+        Aria2::global_stat(self)
+    }
+}
