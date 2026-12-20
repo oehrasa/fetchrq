@@ -51,8 +51,9 @@ browser.downloads.onCreated.addListener(async (item) => {  try {
     if (!size || size < minSize) return;
 
     const filename = (item.filename || "").split(/[\\/]/).pop();
+    const checksum = await pageChecksum(item.referrer, filename);
     await browser.downloads.cancel(item.id);
-    const result = await call({ cmd: "add", url: item.url, filename });
+    const result = await call({ cmd: "add", url: item.url, filename, checksum });
     await browser.storage.local.set({
       last: { url: item.url, result, at: Date.now() },
     });
@@ -67,3 +68,53 @@ browser.runtime.onMessage.addListener((msg) => {
     return call({ cmd: "ping" }).catch((e) => ({ ok: false, error: e.message }));
   }
 });
+
+// ---- checksum discovery on the page that offered the download -------------
+// Fetches the referrer page (needs the optional host permission) and looks
+// for a SHA-256 next to the filename, or for a linked sum file.
+
+function extractChecksum(text, filename) {
+  const hits = [...text.matchAll(/[0-9a-fA-F]{64}/g)].map((m) => ({
+    hash: m[0].toLowerCase(),
+    idx: m.index,
+  }));
+  if (!hits.length) return null;
+  const nameIdx = filename ? text.indexOf(filename) : -1;
+  const near = hits.find((h) => nameIdx >= 0 && Math.abs(h.idx - nameIdx) < 500);
+  if (near) return near.hash;
+  const labeled = text.match(/sha-?256[^0-9a-fA-F]{0,40}([0-9a-fA-F]{64})/i);
+  return labeled ? labeled[1].toLowerCase() : null; // a lone hash is not a promise
+}
+
+async function linkedSumFile(html, base, filename) {
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  for (const a of doc.querySelectorAll("a[href]")) {
+    const href = a.getAttribute("href") || "";
+    if (!/(\.sha256|\.sha256sum|sha256sums|sha256sum\.txt|checksums?)/i.test(href)) continue;
+    try {
+      const u = new URL(href, base).href;
+      const r = await fetch(u, { credentials: "include" });
+      if (!r.ok) continue;
+      for (const line of (await r.text()).split(/\r?\n/)) {
+        const m = line.trim().match(/^([0-9a-fA-F]{64})\s+\*?(.+)$/);
+        const name = m && m[2].trim().split(/[\\/]/).pop();
+        if (m && filename && name === filename) return m[1].toLowerCase();
+      }
+    } catch (e) {
+      /* try the next link */
+    }
+  }
+  return null;
+}
+
+async function pageChecksum(referrer, filename) {
+  try {
+    if (!referrer || !(await browser.permissions.contains({ origins: ["*://*/*"] }))) return null;
+    const resp = await fetch(referrer, { credentials: "include", redirect: "follow" });
+    if (!resp.ok) return null;
+    const html = await resp.text();
+    return extractChecksum(html, filename) || (await linkedSumFile(html, referrer, filename));
+  } catch (e) {
+    return null;
+  }
+}

@@ -15,3 +15,14 @@ document.getElementById("test").addEventListener("click", async () => {
     out.textContent = "Failed: " + e.message;
   }
 });
+
+const grant = document.getElementById("grant");
+browser.permissions
+  .contains({ origins: ["*://*/*"] })
+  .then((ok) => (grant.textContent = ok ? "Page checksum detection: on" : "Enable page checksum detection"));
+
+grant.addEventListener("click", async () => {
+  const ok = await browser.permissions.request({ origins: ["*://*/*"] });
+  grant.textContent = ok ? "Page checksum detection: on" : "Enable page checksum detection";
+  out.textContent = ok ? "Permission granted." : "Permission denied.";
+});
