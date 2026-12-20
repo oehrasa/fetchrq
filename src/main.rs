@@ -1,6 +1,7 @@
 mod app;
 mod aria2;
 mod model;
+mod tray;
 
 use std::time::{Duration, Instant};
 

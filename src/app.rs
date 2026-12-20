@@ -3,6 +3,7 @@ use crate::model::{
     in_window, load_queue, load_settings, parse_hhmm, save_queue, save_settings, sha256_file,
     QueueItem, Settings,
 };
+use crate::tray::{QgetTray, TrayAction};
 use chrono::Local;
 use egui::{Color32, RichText};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -26,6 +27,11 @@ pub struct QgetApp {
     pending_finish: Option<(String, Instant)>,
     _lock: Option<std::fs::File>,
     dirty: bool,
+    tray_tx: Sender<TrayAction>,
+    tray_rx: Receiver<TrayAction>,
+    tray_handle: Option<ksni::blocking::Handle<QgetTray>>,
+    window_visible: bool,
+    quit_requested: bool,
 }
 
 impl QgetApp {
@@ -44,6 +50,8 @@ impl QgetApp {
             Ok(a) => (Some(a), None),
             Err(e) => (None, Some(format!("{e:#}"))),
         };
+        let (tray_tx, tray_rx) = channel();
+        let tray_handle = crate::tray::spawn(tray_tx.clone());
         Self {
             settings,
             queue,
@@ -62,6 +70,53 @@ impl QgetApp {
             pending_finish: None,
             _lock: lock,
             dirty: false,
+            tray_tx,
+            tray_rx,
+            tray_handle,
+            window_visible: true,
+            quit_requested: false,
+        }
+    }
+
+    fn handle_tray(&mut self, ctx: &egui::Context) {
+        while let Ok(action) = self.tray_rx.try_recv() {
+            match action {
+                TrayAction::ToggleWindow => {
+                    self.window_visible = !self.window_visible;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(self.window_visible));
+                    if self.window_visible {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                }
+                TrayAction::PauseAll => {
+                    if let Some(aria) = &self.aria {
+                        let _ = aria.pause_all();
+                        for it in &mut self.queue {
+                            if it.state == "downloading" {
+                                it.state = "paused".into();
+                            }
+                        }
+                        self.dirty = true;
+                    }
+                }
+                TrayAction::ResumeAll => {
+                    if let Some(aria) = &self.aria {
+                        let _ = aria.unpause_all();
+                    }
+                }
+                TrayAction::Quit => {
+                    self.quit_requested = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+        // Closing the window hides to tray (unless there is no tray or we're quitting).
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quit_requested {
+            if self.tray_handle.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.window_visible = false;
+            }
         }
     }
 
@@ -320,8 +375,14 @@ impl QgetApp {
 }
 
 impl eframe::App for QgetApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_tray(ctx);
+        self.tick(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.handle_tray(&ctx);
         self.tick(&ctx);
 
         egui::Panel::top("add").show(ui, |ui| {

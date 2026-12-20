@@ -14,6 +14,7 @@ Made to replace Persepolis's flaky scheduled downloads: pausing and removing alw
 - **SHA-256 verification** on completion, with `checksum-failed` badge and one-click retry
 - **Clipboard monitor**: URL copied elsewhere is offered for adding
 - **Finish action** when the queue drains: notify (default), suspend, or shutdown (30 s cancellable countdown)
+- **Tray icon** (StatusNotifier): closing the window keeps qget running; menu has Show/Hide, Pause all, Resume all, Quit
 - Queue and settings persist in `~/.config/qget/`
 
 ## Requirements

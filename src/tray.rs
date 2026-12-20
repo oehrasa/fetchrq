@@ -1,0 +1,81 @@
+use std::sync::mpsc::Sender;
+
+#[derive(Clone, Copy, Debug)]
+pub enum TrayAction {
+    ToggleWindow,
+    PauseAll,
+    ResumeAll,
+    Quit,
+}
+
+pub struct QgetTray {
+    pub tx: Sender<TrayAction>,
+}
+
+impl ksni::Tray for QgetTray {
+    fn id(&self) -> String {
+        "qget".into()
+    }
+
+    fn icon_name(&self) -> String {
+        "folder-download".into()
+    }
+
+    fn title(&self) -> String {
+        "qget".into()
+    }
+
+    fn activate(&mut self, _x: i32, _y: i32) {
+        let _ = self.tx.send(TrayAction::ToggleWindow);
+    }
+
+    fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
+        use ksni::menu::*;
+        vec![
+            StandardItem {
+                label: "Show / Hide".into(),
+                activate: Box::new(|t: &mut QgetTray| {
+                    let _ = t.tx.send(TrayAction::ToggleWindow);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Pause all".into(),
+                activate: Box::new(|t: &mut QgetTray| {
+                    let _ = t.tx.send(TrayAction::PauseAll);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Resume all".into(),
+                activate: Box::new(|t: &mut QgetTray| {
+                    let _ = t.tx.send(TrayAction::ResumeAll);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            MenuItem::Separator,
+            StandardItem {
+                label: "Quit".into(),
+                activate: Box::new(|t: &mut QgetTray| {
+                    let _ = t.tx.send(TrayAction::Quit);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        ]
+    }
+}
+
+pub fn spawn(tx: Sender<TrayAction>) -> Option<ksni::blocking::Handle<QgetTray>> {
+    use ksni::blocking::TrayMethods;
+    match (QgetTray { tx }).spawn() {
+        Ok(h) => Some(h),
+        Err(e) => {
+            eprintln!("qget: tray icon unavailable: {e}");
+            None
+        }
+    }
+}
