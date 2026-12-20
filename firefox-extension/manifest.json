@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "qget connector",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Send downloads to qget and offer published SHA-256 checksums.",
   "browser_specific_settings": {
     "gecko": {
@@ -20,6 +20,7 @@
   ],
   "background": {
     "scripts": [
+      "checksum-utils.js",
       "background.js"
     ]
   },

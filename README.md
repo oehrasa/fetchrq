@@ -70,11 +70,15 @@ tray and aria2 RPC timings to stderr).
 - The scheduler runs only while qget is open
 - aria2 engine options (connections, split) apply to new downloads
 
+## Performance
+
+See [BENCHMARK.md](BENCHMARK.md) for engine, real-network and GUI-memory comparisons.
+
 ## Roadmap
 
-- Tray icon with hide-to-tray
 - Per-item speed limits / proxy
 - Export/import queue
+- Torrent support
 
 ## License
 

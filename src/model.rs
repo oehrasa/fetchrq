@@ -236,6 +236,22 @@ mod tests {
     }
 
     #[test]
+    fn rotation_caps_logs() {
+        let path = std::env::temp_dir().join(format!("qget-rot-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.1", path.display()));
+        std::fs::write(&path, vec![b'x'; 100]).unwrap();
+        rotate_if_big(&path, 10);
+        assert!(!path.exists());
+        assert!(std::path::PathBuf::from(format!("{}.1", path.display())).exists());
+        std::fs::write(&path, b"tiny").unwrap();
+        rotate_if_big(&path, 10);
+        assert!(path.exists());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.1", path.display()));
+    }
+
+    #[test]
     fn remote_change_detection() {
         let old = (
             Some(100u64),
@@ -284,4 +300,18 @@ pub fn tail_lines(path: &std::path::Path, max_bytes: u64, max_lines: usize) -> V
         lines = lines.split_off(lines.len() - max_lines);
     }
     lines
+}
+
+/// Rotate `path` to `path.1` when it exceeds `max_bytes` (called before a new
+/// log is opened, so logs never grow without bound).
+pub fn rotate_if_big(path: &std::path::Path, max_bytes: u64) {
+    let Ok(md) = std::fs::metadata(path) else {
+        return;
+    };
+    if md.len() <= max_bytes {
+        return;
+    }
+    let mut rotated = path.as_os_str().to_os_string();
+    rotated.push(".1");
+    let _ = std::fs::rename(path, std::path::PathBuf::from(rotated));
 }

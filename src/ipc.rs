@@ -36,7 +36,10 @@ impl Drop for IpcServer {
 
 impl IpcServer {
     pub fn start(tx: Sender<IpcMsg>) -> Option<Self> {
-        let path = socket_path();
+        Self::start_at(socket_path(), tx)
+    }
+
+    pub fn start_at(path: PathBuf, tx: Sender<IpcMsg>) -> Option<Self> {
         // A stale socket (no listener) must be removed before binding.
         if path.exists() && UnixStream::connect(&path).is_err() {
             let _ = std::fs::remove_file(&path);
@@ -110,4 +113,65 @@ fn handle(stream: UnixStream, tx: Sender<IpcMsg>) {
         _ => json!({"ok": false, "error": "unknown command"}),
     };
     let _ = writeln!(writer, "{resp}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    fn roundtrip(path: &std::path::Path, req: &str) -> String {
+        let mut c = UnixStream::connect(path).unwrap();
+        writeln!(c, "{req}").unwrap();
+        let mut line = String::new();
+        BufReader::new(c).read_line(&mut line).unwrap();
+        line
+    }
+
+    #[test]
+    fn ping_over_socket() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let path = std::env::temp_dir().join(format!("qget-ipc-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let srv = IpcServer::start_at(path.clone(), tx).unwrap();
+        let reply = roundtrip(&path, r#"{"cmd":"ping"}"#);
+        assert!(
+            reply.contains(r#""ok":true"#) || reply.contains(r#""ok": true"#),
+            "{reply}"
+        );
+        drop(srv);
+    }
+
+    #[test]
+    fn add_is_forwarded_to_the_app() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = std::env::temp_dir().join(format!("qget-ipc-add-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let srv = IpcServer::start_at(path.clone(), tx).unwrap();
+        let path2 = path.clone();
+        let t = std::thread::spawn(move || {
+            roundtrip(
+                &path2,
+                r#"{"cmd":"add","url":"https://x/f.iso","checksum":"abc"}"#,
+            )
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap() {
+            IpcMsg::Add {
+                url,
+                checksum,
+                reply,
+                ..
+            } => {
+                assert_eq!(url, "https://x/f.iso");
+                assert_eq!(checksum.as_deref(), Some("abc"));
+                reply
+                    .send(serde_json::json!({"ok": true, "id": 7}))
+                    .unwrap();
+            }
+        }
+        let reply = t.join().unwrap();
+        assert!(reply.contains("7"), "{reply}");
+        drop(srv);
+    }
 }

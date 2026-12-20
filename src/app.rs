@@ -117,6 +117,8 @@ pub struct QgetApp {
     last_save: Instant,
     dedupe_tx: Sender<(u64, Option<String>)>,
     dedupe_rx: Receiver<(u64, Option<String>)>,
+    filter: String,
+    scan_index: ScanIndex,
 }
 
 impl QgetApp {
@@ -208,6 +210,10 @@ impl QgetApp {
             last_save: Instant::now() - Duration::from_secs(5),
             dedupe_tx,
             dedupe_rx,
+            filter: String::new(),
+            scan_index: std::sync::Arc::new(
+                std::sync::Mutex::new(std::collections::HashMap::new()),
+            ),
         };
         timing("QgetApp::new done");
         app
@@ -392,8 +398,9 @@ impl QgetApp {
         };
         self.queue[idx].state = "checking".into();
         let tx = self.dedupe_tx.clone();
+        let index = self.scan_index.clone();
         std::thread::spawn(move || {
-            let found = scan_for_existing(&dir, size, &hash);
+            let found = scan_for_existing(&dir, size, &hash, &index);
             let _ = tx.send((id, found));
         });
         true
@@ -1508,6 +1515,14 @@ impl eframe::App for QgetApp {
                 });
                 return;
             }
+            ui.horizontal(|ui| {
+                ui.label("Filter:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.filter)
+                        .desired_width(240.0)
+                        .hint_text("name, URL or state"),
+                );
+            });
             egui::ScrollArea::vertical()
                 .max_height(320.0)
                 .show(ui, |ui| {
@@ -1523,7 +1538,7 @@ impl eframe::App for QgetApp {
                             ui.strong("Checksum");
                             ui.end_row();
                             for i in 0..self.queue.len() {
-                                let (name, state, progress, speed, cs, path) = {
+                                let (name, state, progress, speed, cs, path, url) = {
                                     let it = &self.queue[i];
                                     let name = it
                                         .file_path
@@ -1544,8 +1559,17 @@ impl eframe::App for QgetApp {
                                         it.speed.clone(),
                                         cs,
                                         it.file_path.clone(),
+                                        it.url.clone(),
                                     )
                                 };
+                                let needle = self.filter.trim().to_lowercase();
+                                if !needle.is_empty()
+                                    && !format!("{name} {state} {url}")
+                                        .to_lowercase()
+                                        .contains(&needle)
+                                {
+                                    continue;
+                                }
                                 let short = if name.chars().count() > 52 {
                                     format!("{}…", name.chars().take(51).collect::<String>())
                                 } else {
@@ -1556,6 +1580,11 @@ impl eframe::App for QgetApp {
                                     .on_hover_text(&name);
                                 if label.clicked() {
                                     self.selected = Some(i);
+                                }
+                                if label.double_clicked()
+                                    && let Some(p) = &path
+                                {
+                                    let _ = std::process::Command::new("xdg-open").arg(p).spawn();
                                 }
                                 let mut ask_remove = false;
                                 label.context_menu(|ui| {
@@ -1669,6 +1698,50 @@ mod ui_tests {
     use super::*;
 
     #[test]
+    fn scan_finds_matching_file() {
+        let dir = std::env::temp_dir().join(format!("qget-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let content = b"hello qget";
+        std::fs::write(dir.join("sub/a.bin"), content).unwrap();
+        std::fs::write(dir.join("b.bin"), b"other").unwrap();
+        let h = crate::model::sha256_file(dir.join("sub/a.bin").to_str().unwrap()).unwrap();
+        let index: ScanIndex = Default::default();
+        let found = scan_for_existing(dir.to_str().unwrap(), content.len() as u64, &h, &index);
+        assert_eq!(
+            found,
+            Some(dir.join("sub/a.bin").to_string_lossy().to_string())
+        );
+        assert_eq!(
+            scan_for_existing(
+                dir.to_str().unwrap(),
+                content.len() as u64,
+                &"0".repeat(64),
+                &index
+            ),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_is_bounded() {
+        let dir = std::env::temp_dir().join(format!("qget-scan-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..21 {
+            std::fs::write(dir.join(format!("f{i}.bin")), b"same-size!").unwrap();
+        }
+        // 21 same-size candidates exceed the cap of 20 -> give up (None)
+        let index: ScanIndex = Default::default();
+        assert_eq!(
+            scan_for_existing(dir.to_str().unwrap(), 10, &"0".repeat(64), &index),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn tab_roundtrip() {
         for t in [Tab::Details, Tab::Log, Tab::Schedule, Tab::Settings] {
             assert_eq!(Tab::from_str(t.as_str()), t);
@@ -1677,36 +1750,53 @@ mod ui_tests {
     }
 }
 
+/// Per-directory `(path, size)` index, built once and reused.
+pub type ScanIndex = std::sync::Arc<
+    std::sync::Mutex<std::collections::HashMap<String, Vec<(std::path::PathBuf, u64)>>>,
+>;
+
 /// Look for a local file with the expected size and SHA-256.
-/// Bounded: max 200 folders queued, max 20 size-matching candidates hashed.
-fn scan_for_existing(dir: &str, size: u64, hash: &str) -> Option<String> {
-    let mut stack = vec![std::path::PathBuf::from(dir)];
-    let mut candidates = 0;
-    while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                if stack.len() < 200 {
-                    stack.push(p);
+/// Bounded: max 200 folders per index build, max 20 size-matching candidates hashed.
+fn scan_for_existing(dir: &str, size: u64, hash: &str, index: &ScanIndex) -> Option<String> {
+    let candidates: Vec<std::path::PathBuf> = {
+        let mut idx = index.lock().unwrap();
+        let entries = idx.entry(dir.to_string()).or_insert_with(|| {
+            let mut out = Vec::new();
+            let mut stack = vec![std::path::PathBuf::from(dir)];
+            while let Some(d) = stack.pop() {
+                let Ok(rd) = std::fs::read_dir(&d) else {
+                    continue;
+                };
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        if stack.len() < 200 {
+                            stack.push(p);
+                        }
+                        continue;
+                    }
+                    if let Ok(md) = e.metadata() {
+                        out.push((p, md.len()));
+                    }
                 }
-                continue;
             }
-            let Ok(md) = e.metadata() else { continue };
-            if md.len() != size {
-                continue;
-            }
-            candidates += 1;
-            if candidates > 20 {
-                return None;
-            }
-            if let Ok(h) = crate::model::sha256_file(&p.to_string_lossy())
-                && h == hash
-            {
-                return Some(p.to_string_lossy().to_string());
-            }
+            out
+        });
+        entries
+            .iter()
+            .filter(|(_, len)| *len == size)
+            .take(21)
+            .map(|(p, _)| p.clone())
+            .collect()
+    };
+    if candidates.len() > 20 {
+        return None;
+    }
+    for p in candidates {
+        if let Ok(h) = crate::model::sha256_file(&p.to_string_lossy())
+            && h == hash
+        {
+            return Some(p.to_string_lossy().to_string());
         }
     }
     None

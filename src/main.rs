@@ -15,7 +15,7 @@ fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "qget - verified download manager\n\nUsage:\n  qget                          open the GUI\n  qget --add <url> [sha256]     send a download to the running instance\n  qget --resolve <url>         discover a published checksum\n  qget --selftest <url> [sha256]  headless engine test\n  qget --nmhost                Firefox native messaging host"
+            "qget - verified download manager\n\nUsage:\n  qget                          open the GUI\n  qget --add <url> [sha256]     send a download to the running instance\n                                (add --no-launch to never open the GUI)\n  qget --resolve <url>         discover a published checksum\n  qget --selftest <url> [sha256]  headless engine test\n  qget --nmhost                Firefox native messaging host"
         );
         return eframe::Result::Ok(());
     }
@@ -27,7 +27,8 @@ fn main() -> eframe::Result {
         }
         let checksum = args.get(pos + 2).cloned();
         let req = serde_json::json!({"cmd": "add", "url": url, "checksum": checksum}).to_string();
-        println!("{}", forward_to_app(&req));
+        let launch = !args.iter().any(|a| a == "--no-launch");
+        println!("{}", forward_to_app(&req, launch));
         return eframe::Result::Ok(());
     }
     if args.iter().any(|a| a == "--nmhost") {
@@ -91,7 +92,7 @@ fn nmhost() -> i32 {
             return 1;
         }
         let req = String::from_utf8_lossy(&buf).to_string();
-        let resp = forward_to_app(&req);
+        let resp = forward_to_app(&req, true);
         let out = resp.as_bytes();
         let mut stdout = std::io::stdout();
         let _ = stdout.write_all(&(out.len() as u32).to_ne_bytes());
@@ -100,7 +101,7 @@ fn nmhost() -> i32 {
     }
 }
 
-fn forward_to_app(req: &str) -> String {
+fn forward_to_app(req: &str, launch_if_needed: bool) -> String {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
 
@@ -109,7 +110,7 @@ fn forward_to_app(req: &str) -> String {
         Ok(s) => s,
         Err(_) => {
             // Start qget if it isn't running, then wait briefly for its socket.
-            if let Ok(exe) = std::env::current_exe() {
+            if launch_if_needed && let Ok(exe) = std::env::current_exe() {
                 let _ = std::process::Command::new(exe)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())

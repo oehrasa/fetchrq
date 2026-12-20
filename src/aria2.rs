@@ -53,6 +53,10 @@ impl Aria2 {
                 .unwrap_or(0)
         );
         let session = crate::model::config_dir().join("aria2.session");
+        crate::model::rotate_if_big(
+            &crate::model::config_dir().join("aria2.log"),
+            5 * 1024 * 1024,
+        );
         let limit = if settings.speed_limit_kb > 0 {
             format!("{}K", settings.speed_limit_kb)
         } else {
