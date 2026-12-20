@@ -52,6 +52,8 @@ pub struct QgetApp {
     aria_rx: Option<Receiver<Result<Aria2, String>>>,
     /// Last window state applied to the engine (so pause/unpause happen only on transitions).
     sched_active: Option<bool>,
+    /// Browser-added items waiting for the engine to come up.
+    pending_start: Vec<u64>,
     window_visible: bool,
     quit_requested: bool,
 }
@@ -122,6 +124,7 @@ impl QgetApp {
             tray_available: false,
             aria_rx,
             sched_active: None,
+            pending_start: Vec::new(),
             window_visible: true,
             quit_requested: false,
         };
@@ -369,6 +372,58 @@ impl QgetApp {
         self.start_item(idx);
     }
 
+    fn details_ui(&self, ui: &mut egui::Ui, i: usize) {
+        let it = &self.queue[i];
+        ui.separator();
+        egui::CollapsingHeader::new("Details")
+            .default_open(true)
+            .show(ui, |ui| {
+                let mut rows: Vec<(String, String)> = vec![
+                    ("URL".into(), it.url.clone()),
+                    ("State".into(), it.state.clone()),
+                    ("GID".into(), it.gid.clone().unwrap_or_default()),
+                    ("File".into(), it.file_path.clone().unwrap_or_default()),
+                    ("Expected SHA-256".into(), it.checksum.clone().unwrap_or_default()),
+                    ("Verified SHA-256".into(), it.verified_hash.clone().unwrap_or_default()),
+                    ("Remote size".into(), it.remote_size.map(|s| s.to_string()).unwrap_or_default()),
+                    ("ETag".into(), it.etag.clone().unwrap_or_default()),
+                    ("Last-Modified".into(), it.last_modified.clone().unwrap_or_default()),
+                    ("Retries".into(), it.retry_count.to_string()),
+                ];
+                if let Some(st) = &it.last_status {
+                    for key in [
+                        "status", "connections", "downloadSpeed", "completedLength",
+                        "totalLength", "errorCode", "errorMessage",
+                    ] {
+                        if let Some(v) = st.get(key) {
+                            let val = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+                            rows.push((key.into(), val));
+                        }
+                    }
+                }
+                egui::Grid::new("details").num_columns(2).striped(true).show(ui, |ui| {
+                    for (k, v) in &rows {
+                        if v.is_empty() {
+                            continue;
+                        }
+                        ui.strong(k);
+                        ui.label(v);
+                        ui.end_row();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Copy debug JSON").clicked() {
+                        let j = serde_json::to_string_pretty(it).unwrap_or_default();
+                        ui.ctx().copy_text(j);
+                    }
+                    if ui.button("Open aria2 log").clicked() {
+                        let log = crate::model::config_dir().join("aria2.log");
+                        let _ = std::process::Command::new("xdg-open").arg(log).spawn();
+                    }
+                });
+            });
+    }
+
     fn tick(&mut self, ctx: &egui::Context) {
         // Always keep the app ticking, even on throttled frames: otherwise no
         // further repaint is scheduled and the queue/scheduler would stall.
@@ -411,11 +466,21 @@ impl QgetApp {
             }
         }
 
+        // ---- browser items held until the engine was ready
+        if self.aria.is_some() && !self.pending_start.is_empty() {
+            for id in std::mem::take(&mut self.pending_start) {
+                if let Some(idx) = self.queue.iter().position(|q| q.id == id) {
+                    self.start_item(idx);
+                }
+            }
+        }
+
         // ---- poll aria2 status
         if let Some(aria) = &self.aria {
             for i in 0..self.queue.len() {
                 let Some(gid) = self.queue[i].gid.clone() else { continue };
                 let Ok(st) = aria.tell_status(&gid) else { continue };
+                self.queue[i].last_status = Some(st.clone());
                 let status = st.get("status").and_then(|v| v.as_str()).unwrap_or("");
                 let done = st.get("completedLength").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
                 let total = st.get("totalLength").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
@@ -470,6 +535,7 @@ impl QgetApp {
             match hash {
                 Some(h) => {
                     self.queue[pos].state = "complete".into();
+                    self.queue[pos].verified_hash = Some(h.clone());
                     let it = &self.queue[pos];
                     let path = it.file_path.clone().unwrap_or_default();
                     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -534,6 +600,14 @@ impl QgetApp {
                         checksum.clone(),
                     );
                     self.queue.push(it);
+                    let idx = self.queue.len() - 1;
+                    if self.settings.auto_start {
+                        if self.aria.is_some() {
+                            self.start_item(idx);
+                        } else {
+                            self.pending_start.push(id);
+                        }
+                    }
                     if checksum.is_none() {
                         self.spawn_resolve(id, url.clone());
                     }
@@ -685,6 +759,13 @@ impl eframe::App for QgetApp {
                 if ui.button("↻ Retry").clicked() {
                     if let Some(i) = self.selected { self.retry_item(i); }
                 }
+                ui.menu_button("Open ▾", |ui| {
+                    let path = self
+                        .selected
+                        .and_then(|i| self.queue.get(i))
+                        .and_then(|q| q.file_path.clone());
+                    open_actions(ui, path.as_deref());
+                });
                 ui.separator();
                 let mut lim = self.settings.speed_limit_kb;
                 ui.label("Limit:");
@@ -724,6 +805,12 @@ impl eframe::App for QgetApp {
                         }
                     });
                 ui.checkbox(&mut self.settings.clipboard, "Clipboard monitor");
+                if ui.checkbox(&mut self.settings.auto_start, "Auto-start browser downloads").changed() {
+                    save_settings(&self.settings);
+                }
+                if ui.checkbox(&mut self.settings.debug_log, "aria2 debug log (next start)").changed() {
+                    save_settings(&self.settings);
+                }
                 if let Some((action, deadline)) = &self.pending_finish {
                     let left = deadline.saturating_duration_since(Instant::now()).as_secs();
                     ui.colored_label(Color32::RED, format!("{action} in {left}s"));
@@ -748,44 +835,75 @@ impl eframe::App for QgetApp {
                 });
                 return;
             }
-            egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                 egui::Grid::new("queue").num_columns(6).striped(true).min_col_width(60.0).show(ui, |ui| {
                     ui.strong("File"); ui.strong("State"); ui.strong("Progress"); ui.strong("Speed"); ui.strong("Checksum"); ui.strong("Schedule"); ui.end_row();
                     for i in 0..self.queue.len() {
-                        let it = &self.queue[i];
-                        let name = it.file_path.as_deref().and_then(|p| p.rsplit('/').next()).unwrap_or(&it.url);
+                        let (name, state, progress, speed, cs, sch, path) = {
+                            let it = &self.queue[i];
+                            let name = it.file_path.as_deref().and_then(|p| p.rsplit('/').next()).unwrap_or(&it.url).to_string();
+                            let cs = match (&it.checksum, it.state.as_str()) {
+                                (None, _) => "–".to_string(),
+                                (Some(_), "complete") => "✅ OK".to_string(),
+                                (Some(_), "checksum-failed") => "❌ FAIL".to_string(),
+                                (Some(h), _) => format!("{}…", &h[..h.len().min(8)]),
+                            };
+                            let sch = match (&it.start_at, &it.stop_at) {
+                                (Some(s), Some(e)) => format!("{s}–{e}{}", if it.daily { " daily" } else { "" }),
+                                _ => "–".into(),
+                            };
+                            (name, it.state.clone(), it.progress, it.speed.clone(), cs, sch, it.file_path.clone())
+                        };
                         let label = ui.selectable_label(self.selected == Some(i), name);
                         if label.clicked() { self.selected = Some(i); }
-                        let state_color = match it.state.as_str() {
+                        label.context_menu(|ui| open_actions(ui, path.as_deref()));
+                        let state_color = match state.as_str() {
                             "complete" => Color32::LIGHT_GREEN,
                             "checksum-failed" | "error" => Color32::RED,
                             "downloading" => Color32::LIGHT_BLUE,
                             _ => Color32::GRAY,
                         };
-                        ui.colored_label(state_color, &it.state);
-                        ui.add(egui::ProgressBar::new(it.progress).text(format!("{:.0}%", it.progress * 100.0)).desired_width(140.0));
-                        ui.label(&it.speed);
-                        let cs = match (&it.checksum, it.state.as_str()) {
-                            (None, _) => "–".to_string(),
-                            (Some(_), "complete") => "✅ OK".to_string(),
-                            (Some(_), "checksum-failed") => "❌ FAIL".to_string(),
-                            (Some(h), _) => format!("{}…", &h[..h.len().min(8)]),
-                        };
+                        ui.colored_label(state_color, &state);
+                        ui.add(egui::ProgressBar::new(progress).text(format!("{:.0}%", progress * 100.0)).desired_width(140.0));
+                        ui.label(&speed);
                         ui.label(cs);
-                        let sch = match (&it.start_at, &it.stop_at) {
-                            (Some(s), Some(e)) => format!("{s}–{e}{}", if it.daily { " daily" } else { "" }),
-                            _ => "–".into(),
-                        };
                         ui.label(sch);
                         ui.end_row();
                     }
                 });
             });
+            if let Some(i) = self.selected {
+                if i < self.queue.len() {
+                    self.details_ui(ui, i);
+                }
+            }
         });
     }
 
     fn on_exit(&mut self) {
         save_queue(&self.queue);
         save_settings(&self.settings);
+    }
+}
+
+/// Shared "open file / open folder / copy path" actions (toolbar menu + row menu).
+fn open_actions(ui: &mut egui::Ui, path: Option<&str>) {
+    let exists = path.map(|p| std::path::Path::new(p).exists()).unwrap_or(false);
+    if ui.add_enabled(exists, egui::Button::new("Open file")).clicked() {
+        if let Some(p) = path {
+            let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+        }
+    }
+    if ui.add_enabled(exists, egui::Button::new("Open folder")).clicked() {
+        if let Some(p) = path {
+            if let Some(dir) = std::path::Path::new(p).parent() {
+                let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+            }
+        }
+    }
+    if ui.add_enabled(path.is_some(), egui::Button::new("Copy path")).clicked() {
+        if let Some(p) = path {
+            ui.ctx().copy_text(p.to_string());
+        }
     }
 }

@@ -45,6 +45,10 @@ pub struct QueueItem {
     pub speed: String,
     #[serde(skip)]
     pub file_path: Option<String>,
+    #[serde(skip)]
+    pub last_status: Option<serde_json::Value>,
+    #[serde(skip)]
+    pub verified_hash: Option<String>,
 }
 
 fn default_state() -> String {
@@ -70,6 +74,8 @@ impl QueueItem {
             progress: 0.0,
             speed: String::new(),
             file_path: None,
+            last_status: None,
+            verified_hash: None,
         }
     }
 
@@ -92,6 +98,10 @@ pub struct Settings {
     pub retry_wait: u32,
     pub finish_action: String, // notify | suspend | shutdown
     pub clipboard: bool,
+    /// Start downloads sent by the browser connector immediately.
+    pub auto_start: bool,
+    /// Start aria2 with a debug log (applies on next launch).
+    pub debug_log: bool,
 }
 
 impl Default for Settings {
@@ -106,6 +116,8 @@ impl Default for Settings {
             retry_wait: 5,
             finish_action: "notify".into(),
             clipboard: true,
+            auto_start: true,
+            debug_log: false,
         }
     }
 }

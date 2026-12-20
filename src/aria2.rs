@@ -46,8 +46,8 @@ impl Aria2 {
         } else {
             "0".into()
         };
-        let child = Command::new("aria2c")
-            .args([
+        let mut cmd = Command::new("aria2c");
+        cmd.args([
                 "--enable-rpc",
                 "--rpc-listen-all=false",
                 "--rpc-allow-origin-all=false",
@@ -80,7 +80,16 @@ impl Aria2 {
                 "--save-session",
                 session.to_str().unwrap_or("/tmp/aria2.session"),
                 "--save-session-interval=30",
-            ])
+            ]);
+        if settings.debug_log {
+            let log = crate::model::config_dir().join("aria2.log");
+            cmd.args([
+                "--log-level=debug",
+                "--log",
+                log.to_str().unwrap_or("/tmp/aria2.log"),
+            ]);
+        }
+        let child = cmd
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
