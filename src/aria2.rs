@@ -4,6 +4,20 @@ use serde_json::{json, Value};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Ask the server for the size/ETag/Last-Modified of a URL. Used to verify a
+/// resumed download still refers to the same file.
+pub fn head_remote(url: &str) -> Result<(Option<u64>, Option<String>, Option<String>), String> {
+    let agent = ureq::Agent::new_with_defaults();
+    let resp = agent.head(url).call().map_err(|e| e.to_string())?;
+    let h = resp.headers();
+    let get = |name: &str| h.get(name).and_then(|v| v.to_str().ok()).map(|s| s.to_string());
+    Ok((
+        get("content-length").and_then(|s| s.parse::<u64>().ok()),
+        get("etag"),
+        get("last-modified"),
+    ))
+}
+
 pub struct Aria2 {
     child: Child,
     port: u16,
@@ -44,6 +58,7 @@ impl Aria2 {
                 "--continue=true",
                 "--max-concurrent-downloads=2",
                 "--file-allocation=falloc",
+                "--disk-cache=32M",
                 "--auto-file-renaming=false",
                 "--allow-overwrite=false",
                 "--summary-interval=0",

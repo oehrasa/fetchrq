@@ -46,6 +46,8 @@ pub struct QgetApp {
     tray_spawned: bool,
     tray_available: bool,
     aria_rx: Option<Receiver<Result<Aria2, String>>>,
+    /// Last window state applied to the engine (so pause/unpause happen only on transitions).
+    sched_active: Option<bool>,
     window_visible: bool,
     quit_requested: bool,
 }
@@ -104,6 +106,7 @@ impl QgetApp {
             tray_spawned: false,
             tray_available: false,
             aria_rx,
+            sched_active: None,
             window_visible: true,
             quit_requested: false,
         };
@@ -205,11 +208,60 @@ impl QgetApp {
         self.say(format!("Added {n} download(s)"));
     }
 
+    /// Before adding/resuming: remember the remote size/ETag/Last-Modified, or
+    /// refuse to resume if the remote file changed (partial data is then junk).
+    fn validate_remote(&mut self, idx: usize) -> Result<(), String> {
+        let url = self.queue[idx].url.clone();
+        let (size, etag, lm) = crate::aria2::head_remote(&url)?;
+        let it = &self.queue[idx];
+        let changed = crate::model::remote_changed(
+            &(it.remote_size, it.etag.clone(), it.last_modified.clone()),
+            &(size, etag.clone(), lm.clone()),
+        );
+        if changed {
+            let gid = it.gid.clone();
+            let path = it.file_path.clone();
+            let it = &mut self.queue[idx];
+            if let Some(p) = &path {
+                let _ = std::fs::remove_file(p);
+                let _ = std::fs::remove_file(format!("{p}.aria2"));
+            }
+            if let (Some(g), Some(aria)) = (gid, &self.aria) {
+                let _ = aria.remove(&g);
+            }
+            it.gid = None;
+            it.state = "error".into();
+            it.remote_size = size;
+            it.etag = etag;
+            it.last_modified = lm;
+            self.dirty = true;
+            return Err("remote file changed since the download started; partial data discarded".into());
+        }
+        let it = &mut self.queue[idx];
+        it.remote_size = size.or(it.remote_size);
+        it.etag = etag.or(it.etag.clone());
+        it.last_modified = lm.or(it.last_modified.clone());
+        self.dirty = true;
+        Ok(())
+    }
+
     fn start_item(&mut self, idx: usize) {
-        let Some(aria) = &self.aria else {
+        if self.aria.is_none() {
             self.say("Engine is still starting…");
             return;
-        };
+        }
+        // A resumed/partial download must still match the remote file.
+        let has_partial = self.queue[idx].gid.is_some() || self.queue[idx].file_path.is_some();
+        if has_partial {
+            if let Err(e) = self.validate_remote(idx) {
+                self.say(e);
+                return;
+            }
+        } else if let Err(e) = self.validate_remote(idx) {
+            // metadata is best-effort: a server without HEAD support shouldn't block us
+            let _ = e;
+        }
+        let aria = self.aria.as_ref().unwrap();
         let dir = self.queue[idx].dir.clone();
         let url = self.queue[idx].url.clone();
         let hash = self.queue[idx].checksum.clone();
@@ -369,8 +421,17 @@ impl QgetApp {
 
         // ---- checksum results
         while let Ok((id, ok)) = self.hash_rx.try_recv() {
-            if let Some(it) = self.queue.iter_mut().find(|q| q.id == id) {
-                it.state = if ok { "complete".into() } else { "checksum-failed".into() };
+            if let Some(pos) = self.queue.iter().position(|q| q.id == id) {
+                if ok {
+                    self.queue[pos].state = "complete".into();
+                } else if self.queue[pos].retry_count == 0 {
+                    // one automatic retry from scratch: a bad partial is worthless
+                    self.queue[pos].retry_count += 1;
+                    self.say("Checksum failed - retrying once from scratch");
+                    self.retry_item(pos);
+                } else {
+                    self.queue[pos].state = "checksum-failed".into();
+                }
                 self.dirty = true;
             }
         }
@@ -391,14 +452,13 @@ impl QgetApp {
             any_scheduled = true;
             if in_window(now, s, e) {
                 should_run = true;
-                if !matches!(
-                    it.state.as_str(),
-                    "downloading" | "verifying" | "complete" | "checksum-failed"
-                ) {
+                // Only untouched items start automatically: never restart an
+                // errored item (e.g. remote changed) or one the user paused.
+                if matches!(it.state.as_str(), "scheduled" | "waiting") {
                     it.state = "scheduled".into();
                     to_start.push(i);
                 }
-            } else if matches!(it.state.as_str(), "scheduled" | "downloading" | "paused") {
+            } else if matches!(it.state.as_str(), "scheduled" | "downloading") {
                 it.state = if it.daily {
                     "scheduled".into()
                 } else {
@@ -407,11 +467,17 @@ impl QgetApp {
             }
         }
         if any_scheduled {
-            if let Some(aria) = &self.aria {
-                if should_run {
-                    let _ = aria.unpause_all();
-                } else {
-                    let _ = aria.pause_all();
+            let target = Some(should_run);
+            // Pause/unpause only when the window state changes, so a manual
+            // pause is not undone by the next tick.
+            if self.sched_active != target {
+                self.sched_active = target;
+                if let Some(aria) = &self.aria {
+                    if should_run {
+                        let _ = aria.unpause_all();
+                    } else {
+                        let _ = aria.pause_all();
+                    }
                 }
             }
         }

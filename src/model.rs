@@ -30,6 +30,14 @@ pub struct QueueItem {
     pub daily: bool,
     #[serde(default)]
     pub retry_count: u32,
+    /// Remote file metadata captured before the download, used to detect a
+    /// changed file before resuming (like MDM's resume validator).
+    #[serde(default)]
+    pub remote_size: Option<u64>,
+    #[serde(default)]
+    pub etag: Option<String>,
+    #[serde(default)]
+    pub last_modified: Option<String>,
     // transient UI fields
     #[serde(skip)]
     pub progress: f32,
@@ -56,6 +64,9 @@ impl QueueItem {
             stop_at: None,
             daily: false,
             retry_count: 0,
+            remote_size: None,
+            etag: None,
+            last_modified: None,
             progress: 0.0,
             speed: String::new(),
             file_path: None,
@@ -142,6 +153,16 @@ pub fn in_window(now: NaiveTime, start: NaiveTime, stop: NaiveTime) -> bool {
     }
 }
 
+/// True when stored remote metadata and freshly fetched metadata disagree.
+pub fn remote_changed(
+    old: &(Option<u64>, Option<String>, Option<String>),
+    new: &(Option<u64>, Option<String>, Option<String>),
+) -> bool {
+    (old.0.is_some() && new.0.is_some() && old.0 != new.0)
+        || (old.1.is_some() && new.1.is_some() && old.1 != new.1)
+        || (old.2.is_some() && new.2.is_some() && old.2 != new.2)
+}
+
 pub fn sha256_file(path: &str) -> io::Result<String> {
     use sha2::{Digest, Sha256};
     let mut f = File::open(path)?;
@@ -177,5 +198,17 @@ mod tests {
         assert!(in_window(t("23:30"), t("22:00"), t("02:00")));
         assert!(in_window(t("01:00"), t("22:00"), t("02:00")));
         assert!(!in_window(t("12:00"), t("22:00"), t("02:00")));
+    }
+
+    #[test]
+    fn remote_change_detection() {
+        let old = (Some(100u64), Some("\"a\"".to_string()), Some("Mon".to_string()));
+        // identical / unknown metadata is not a change
+        assert!(!remote_changed(&old, &old));
+        assert!(!remote_changed(&old, &(None, None, None)));
+        // any differing known field is a change
+        assert!(remote_changed(&old, &(Some(101), Some("\"a\"".into()), Some("Mon".into()))));
+        assert!(remote_changed(&old, &(Some(100), Some("\"b\"".into()), Some("Mon".into()))));
+        assert!(remote_changed(&old, &(Some(100), Some("\"a\"".into()), Some("Tue".into()))));
     }
 }
