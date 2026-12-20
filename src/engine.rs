@@ -24,7 +24,11 @@ pub trait EngineControl {
 /// Everything that is only read.
 pub trait EngineStatus {
     fn tell_status(&self, gid: &str) -> Result<Value>;
-    fn global_stat(&self) -> Result<Value>;
+    /// Batch status query. The default loops; engines can override with a
+    /// single round trip (aria2 uses system.multicall).
+    fn tell_status_many(&self, gids: &[String]) -> Result<Vec<Value>> {
+        gids.iter().map(|g| self.tell_status(g)).collect()
+    }
 }
 
 /// Contract every engine must satisfy (see the contract test below).
@@ -112,9 +116,6 @@ pub mod mock {
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("unknown gid"))
         }
-        fn global_stat(&self) -> Result<Value> {
-            Ok(serde_json::json!({"downloadSpeed": "0"}))
-        }
     }
 }
 
@@ -125,12 +126,16 @@ mod tests {
 
     /// Liskov-style contract checks: same calls, same observable behaviour.
     fn contract<E: DownloadEngine>(e: &E) {
-        let gid = e.add_uri("https://example.com/f.iso", "/tmp", None).unwrap();
+        let gid = e
+            .add_uri("https://example.com/f.iso", "/tmp", None)
+            .unwrap();
         assert_eq!(e.tell_status(&gid).unwrap()["status"], "active");
         e.pause(&gid).unwrap();
         assert_eq!(e.tell_status(&gid).unwrap()["status"], "paused");
         e.unpause(&gid).unwrap();
         assert_eq!(e.tell_status(&gid).unwrap()["status"], "active");
+        let batch = e.tell_status_many(&[gid.clone()]).unwrap();
+        assert_eq!(batch.len(), 1);
         e.remove(&gid).unwrap();
         // unknown gid -> Err, never panic
         assert!(e.tell_status(&gid).is_err());

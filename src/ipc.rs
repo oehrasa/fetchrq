@@ -4,11 +4,11 @@
 //! newline-delimited JSON. The Firefox native-messaging host (`qget --nmhost`)
 //! forwards browser requests here.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Sender;
 
 pub enum IpcMsg {
     Add {
@@ -58,23 +58,37 @@ impl IpcServer {
 }
 
 fn handle(stream: UnixStream, tx: Sender<IpcMsg>) {
-    let Ok(reader_stream) = stream.try_clone() else { return };
+    let Ok(reader_stream) = stream.try_clone() else {
+        return;
+    };
     let mut reader = BufReader::new(reader_stream);
     let mut writer = stream;
     let mut line = String::new();
     if reader.read_line(&mut line).is_err() {
         return;
     }
-    let Ok(req) = serde_json::from_str::<Value>(&line) else { return };
+    let Ok(req) = serde_json::from_str::<Value>(&line) else {
+        return;
+    };
     let cmd = req.get("cmd").and_then(|c| c.as_str()).unwrap_or("");
     let resp = match cmd {
         "ping" => json!({"ok": true, "app": "qget"}),
         "add" => {
             let (rtx, rrx) = std::sync::mpsc::channel();
             let msg = IpcMsg::Add {
-                url: req.get("url").and_then(|u| u.as_str()).unwrap_or("").to_string(),
-                checksum: req.get("checksum").and_then(|c| c.as_str()).map(str::to_string),
-                filename: req.get("filename").and_then(|c| c.as_str()).map(str::to_string),
+                url: req
+                    .get("url")
+                    .and_then(|u| u.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                checksum: req
+                    .get("checksum")
+                    .and_then(|c| c.as_str())
+                    .map(str::to_string),
+                filename: req
+                    .get("filename")
+                    .and_then(|c| c.as_str())
+                    .map(str::to_string),
                 reply: rtx,
             };
             if tx.send(msg).is_err() {
@@ -87,7 +101,9 @@ fn handle(stream: UnixStream, tx: Sender<IpcMsg>) {
         "head" => {
             let url = req.get("url").and_then(|u| u.as_str()).unwrap_or("");
             match crate::aria2::head_remote(url) {
-                Ok((size, etag, lm)) => json!({"ok": true, "size": size, "etag": etag, "last_modified": lm}),
+                Ok((size, etag, lm)) => {
+                    json!({"ok": true, "size": size, "etag": etag, "last_modified": lm})
+                }
                 Err(e) => json!({"ok": false, "error": e}),
             }
         }

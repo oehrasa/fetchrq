@@ -102,6 +102,10 @@ pub struct Settings {
     pub auto_start: bool,
     /// Start aria2 with a debug log (applies on next launch).
     pub debug_log: bool,
+    /// Last window size, restored on launch.
+    pub window_size: Option<[f32; 2]>,
+    /// Last selected tab, restored on launch.
+    pub tab: Option<String>,
 }
 
 impl Default for Settings {
@@ -118,6 +122,8 @@ impl Default for Settings {
             clipboard: true,
             auto_start: true,
             debug_log: false,
+            window_size: None,
+            tab: None,
         }
     }
 }
@@ -175,7 +181,8 @@ pub fn remote_changed(
         || (old.2.is_some() && new.2.is_some() && old.2 != new.2)
 }
 
-pub fn sha256_file(path: &str) -> io::Result<String> {    use sha2::{Digest, Sha256};
+pub fn sha256_file(path: &str) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
     let mut f = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
@@ -211,7 +218,6 @@ mod tests {
         assert!(!in_window(t("12:00"), t("22:00"), t("02:00")));
     }
 
-
     #[test]
     fn tail_lines_works() {
         let path = std::env::temp_dir().join(format!("qget-tail-{}.log", std::process::id()));
@@ -225,14 +231,27 @@ mod tests {
 
     #[test]
     fn remote_change_detection() {
-        let old = (Some(100u64), Some("\"a\"".to_string()), Some("Mon".to_string()));
+        let old = (
+            Some(100u64),
+            Some("\"a\"".to_string()),
+            Some("Mon".to_string()),
+        );
         // identical / unknown metadata is not a change
         assert!(!remote_changed(&old, &old));
         assert!(!remote_changed(&old, &(None, None, None)));
         // any differing known field is a change
-        assert!(remote_changed(&old, &(Some(101), Some("\"a\"".into()), Some("Mon".into()))));
-        assert!(remote_changed(&old, &(Some(100), Some("\"b\"".into()), Some("Mon".into()))));
-        assert!(remote_changed(&old, &(Some(100), Some("\"a\"".into()), Some("Tue".into()))));
+        assert!(remote_changed(
+            &old,
+            &(Some(101), Some("\"a\"".into()), Some("Mon".into()))
+        ));
+        assert!(remote_changed(
+            &old,
+            &(Some(100), Some("\"b\"".into()), Some("Mon".into()))
+        ));
+        assert!(remote_changed(
+            &old,
+            &(Some(100), Some("\"a\"".into()), Some("Tue".into()))
+        ));
     }
 }
 
@@ -240,7 +259,9 @@ mod tests {
 /// `max_lines` complete lines (oldest first). Missing file = empty.
 pub fn tail_lines(path: &std::path::Path, max_bytes: u64, max_lines: usize) -> Vec<String> {
     use std::io::{Seek, SeekFrom};
-    let Ok(mut f) = File::open(path) else { return Vec::new() };
+    let Ok(mut f) = File::open(path) else {
+        return Vec::new();
+    };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let start = len.saturating_sub(max_bytes);
     if f.seek(SeekFrom::Start(start)).is_err() {

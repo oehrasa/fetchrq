@@ -13,6 +13,23 @@ use std::time::{Duration, Instant};
 fn main() -> eframe::Result {
     app::mark_start();
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "qget - verified download manager\n\nUsage:\n  qget                          open the GUI\n  qget --add <url> [sha256]     send a download to the running instance\n  qget --resolve <url>         discover a published checksum\n  qget --selftest <url> [sha256]  headless engine test\n  qget --nmhost                Firefox native messaging host"
+        );
+        return eframe::Result::Ok(());
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--add") {
+        let url = args.get(pos + 1).cloned().unwrap_or_default();
+        if url.is_empty() {
+            eprintln!("usage: qget --add <url> [sha256]");
+            std::process::exit(2);
+        }
+        let checksum = args.get(pos + 2).cloned();
+        let req = serde_json::json!({"cmd": "add", "url": url, "checksum": checksum}).to_string();
+        println!("{}", forward_to_app(&req));
+        return eframe::Result::Ok(());
+    }
     if args.iter().any(|a| a == "--nmhost") {
         std::process::exit(nmhost());
     }
@@ -26,7 +43,9 @@ fn main() -> eframe::Result {
             }
             None => {
                 eprintln!("no published checksum found for {url}");
-                return eframe::Result::Err(eframe::Error::AppCreation(std::io::Error::other("no checksum").into()));
+                return eframe::Result::Err(eframe::Error::AppCreation(
+                    std::io::Error::other("no checksum").into(),
+                ));
             }
         }
     }
@@ -36,9 +55,14 @@ fn main() -> eframe::Result {
         std::process::exit(selftest(&url, expected));
     }
 
+    let saved = model::load_settings();
+    let size = saved
+        .window_size
+        .map(|s| [s[0].max(800.0), s[1].max(500.0)])
+        .unwrap_or([980.0, 620.0]);
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([980.0, 620.0])
+            .with_inner_size(size)
             .with_title("qget"),
         ..Default::default()
     };
@@ -126,8 +150,10 @@ fn selftest(url: &str, expected: Option<String>) -> i32 {
     }
     let dir = "/tmp/opencode/qget-test";
     let _ = std::fs::create_dir_all(dir);
-    let mut settings = model::Settings::default();
-    settings.download_dir = dir.to_string();
+    let settings = model::Settings {
+        download_dir: dir.to_string(),
+        ..Default::default()
+    };
 
     let aria = match aria2::Aria2::start(&settings) {
         Ok(a) => a,
@@ -152,12 +178,14 @@ fn selftest(url: &str, expected: Option<String>) -> i32 {
             return 1;
         }
         std::thread::sleep(Duration::from_millis(300));
-        let Ok(st) = aria.tell_status(&gid) else { continue };
+        let Ok(st) = aria.tell_status(&gid) else {
+            continue;
+        };
         let status = st.get("status").and_then(|v| v.as_str()).unwrap_or("");
-        if let Some(f) = st.get("files").and_then(|f| f.get(0)) {
-            if let Some(p) = f.get("path").and_then(|p| p.as_str()) {
-                path = p.to_string();
-            }
+        if let Some(f) = st.get("files").and_then(|f| f.get(0))
+            && let Some(p) = f.get("path").and_then(|p| p.as_str())
+        {
+            path = p.to_string();
         }
         match status {
             "complete" => break,

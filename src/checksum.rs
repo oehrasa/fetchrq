@@ -21,20 +21,20 @@ pub fn parse_sum_file(text: &str, filename: &str) -> Option<String> {
             continue;
         }
         if let Some(rest) = line.strip_prefix("SHA256 (") {
-            if let Some((name, hash)) = rest.split_once(") = ") {
-                if name.trim_end() == filename {
-                    return normalize_hex(hash);
-                }
+            if let Some((name, hash)) = rest.split_once(") = ")
+                && name.trim_end() == filename
+            {
+                return normalize_hex(hash);
             }
             continue;
         }
         let mut it = line.splitn(2, char::is_whitespace);
         let hash = it.next().unwrap_or("");
         let name = it.next().unwrap_or("").trim_start_matches('*').trim();
-        if name == filename {
-            if let Some(h) = normalize_hex(hash) {
-                return Some(h);
-            }
+        if name == filename
+            && let Some(h) = normalize_hex(hash)
+        {
+            return Some(h);
         }
     }
     None
@@ -83,25 +83,24 @@ fn resolve_github(owner: &str, repo: &str, filename: &str) -> Option<(String, St
         let assets = rel.get("assets")?.as_array()?;
         // 1a. the asset itself may carry a digest
         for a in assets {
-            if a.get("name").and_then(|n| n.as_str()) == Some(filename) {
-                if let Some(d) = a.get("digest").and_then(|d| d.as_str()) {
-                    if let Some(h) = normalize_hex(d) {
-                        return Some((h, format!("GitHub Releases API digest for {filename}")));
-                    }
-                }
+            if a.get("name").and_then(|n| n.as_str()) == Some(filename)
+                && let Some(d) = a.get("digest").and_then(|d| d.as_str())
+                && let Some(h) = normalize_hex(d)
+            {
+                return Some((h, format!("GitHub Releases API digest for {filename}")));
             }
         }
         // 1b. otherwise a published .sha256 asset next to it
         for a in assets {
             let n = a.get("name").and_then(|n| n.as_str()).unwrap_or("");
-            if n == format!("{filename}.sha256") || n.eq_ignore_ascii_case("SHA256SUMS") || n.eq_ignore_ascii_case("sha256sums.txt") {
-                if let Some(u) = a.get("browser_download_url").and_then(|u| u.as_str()) {
-                    if let Some(t) = fetch_text(u) {
-                        if let Some(h) = parse_sum_file(&t, filename) {
-                            return Some((h, format!("GitHub release asset {n}")));
-                        }
-                    }
-                }
+            if (n == format!("{filename}.sha256")
+                || n.eq_ignore_ascii_case("SHA256SUMS")
+                || n.eq_ignore_ascii_case("sha256sums.txt"))
+                && let Some(u) = a.get("browser_download_url").and_then(|u| u.as_str())
+                && let Some(t) = fetch_text(u)
+                && let Some(h) = parse_sum_file(&t, filename)
+            {
+                return Some((h, format!("GitHub release asset {n}")));
             }
         }
     }
@@ -114,10 +113,10 @@ pub fn resolve(url: &str) -> Option<(String, String)> {
     if name.is_empty() {
         return None;
     }
-    if let Some((owner, repo)) = github_repo(url) {
-        if let Some(r) = resolve_github(&owner, &repo, &name) {
-            return Some(r);
-        }
+    if let Some((owner, repo)) = github_repo(url)
+        && let Some(r) = resolve_github(&owner, &repo, &name)
+    {
+        return Some(r);
     }
     let dir = dir_of(url);
     let candidates = [
@@ -129,10 +128,10 @@ pub fn resolve(url: &str) -> Option<(String, String)> {
     ];
     for cand in candidates {
         let u = format!("{dir}{cand}");
-        if let Some(text) = fetch_text(&u) {
-            if let Some(h) = parse_sum_file(&text, &name) {
-                return Some((h, u));
-            }
+        if let Some(text) = fetch_text(&u)
+            && let Some(h) = parse_sum_file(&text, &name)
+        {
+            return Some((h, u));
         }
     }
     None
@@ -146,8 +145,14 @@ mod tests {
     fn parse_common_formats() {
         let f = "linuxmint-27-cinnamon-64bit.iso";
         let h = "ec7a7bf20016d2fcc571f3ab677a153086d190c2a956fd15d85e822f48aabbec";
-        assert_eq!(parse_sum_file(&format!("{h}  {f}\n"), f).as_deref(), Some(h));
-        assert_eq!(parse_sum_file(&format!("{h} *{f}\n"), f).as_deref(), Some(h));
+        assert_eq!(
+            parse_sum_file(&format!("{h}  {f}\n"), f).as_deref(),
+            Some(h)
+        );
+        assert_eq!(
+            parse_sum_file(&format!("{h} *{f}\n"), f).as_deref(),
+            Some(h)
+        );
         assert_eq!(
             parse_sum_file(&format!("SHA256 ({f}) = {}\n", h.to_uppercase()), f).as_deref(),
             Some(h)
@@ -162,7 +167,10 @@ mod tests {
     fn url_helpers() {
         assert_eq!(filename_of("https://a/b/file.iso?x=1"), "file.iso");
         assert_eq!(dir_of("https://a/b/file.iso?x=1"), "https://a/b/");
-        assert_eq!(github_repo("https://github.com/o/r/releases/download/v1/f.iso"), Some(("o".into(), "r".into())));
+        assert_eq!(
+            github_repo("https://github.com/o/r/releases/download/v1/f.iso"),
+            Some(("o".into(), "r".into()))
+        );
         assert_eq!(github_repo("https://example.com/o/r"), None);
     }
 }

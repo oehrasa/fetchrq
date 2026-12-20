@@ -1,16 +1,23 @@
 use crate::model::Settings;
-use anyhow::{bail, Context, Result};
-use serde_json::{json, Value};
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// `(size, ETag, Last-Modified)` from a HEAD request.
+pub type RemoteMeta = (Option<u64>, Option<String>, Option<String>);
+
 /// Ask the server for the size/ETag/Last-Modified of a URL. Used to verify a
 /// resumed download still refers to the same file.
-pub fn head_remote(url: &str) -> Result<(Option<u64>, Option<String>, Option<String>), String> {
+pub fn head_remote(url: &str) -> Result<RemoteMeta, String> {
     let agent = ureq::Agent::new_with_defaults();
     let resp = agent.head(url).call().map_err(|e| e.to_string())?;
     let h = resp.headers();
-    let get = |name: &str| h.get(name).and_then(|v| v.to_str().ok()).map(|s| s.to_string());
+    let get = |name: &str| {
+        h.get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+    };
     Ok((
         get("content-length").and_then(|s| s.parse::<u64>().ok()),
         get("etag"),
@@ -48,39 +55,39 @@ impl Aria2 {
         };
         let mut cmd = Command::new("aria2c");
         cmd.args([
-                "--enable-rpc",
-                "--rpc-listen-all=false",
-                "--rpc-allow-origin-all=false",
-                "--rpc-listen-port",
-                &port.to_string(),
-                "--rpc-secret",
-                &secret,
-                "--continue=true",
-                "--max-concurrent-downloads=2",
-                "--file-allocation=falloc",
-                "--disk-cache=32M",
-                "--auto-file-renaming=false",
-                "--allow-overwrite=false",
-                "--summary-interval=0",
-                "--connect-timeout=15",
-                "--timeout=30",
-                // Die together with qget, even if it is killed with SIGTERM.
-                "--stop-with-process",
-                &std::process::id().to_string(),
-                "--max-connection-per-server",
-                &settings.connections.to_string(),
-                "--split",
-                &settings.split.to_string(),
-                "--max-tries",
-                &settings.max_tries.to_string(),
-                "--retry-wait",
-                &settings.retry_wait.to_string(),
-                "--max-overall-download-limit",
-                &limit,
-                "--save-session",
-                session.to_str().unwrap_or("/tmp/aria2.session"),
-                "--save-session-interval=30",
-            ]);
+            "--enable-rpc",
+            "--rpc-listen-all=false",
+            "--rpc-allow-origin-all=false",
+            "--rpc-listen-port",
+            &port.to_string(),
+            "--rpc-secret",
+            &secret,
+            "--continue=true",
+            "--max-concurrent-downloads=2",
+            "--file-allocation=falloc",
+            "--disk-cache=32M",
+            "--auto-file-renaming=false",
+            "--allow-overwrite=false",
+            "--summary-interval=0",
+            "--connect-timeout=15",
+            "--timeout=30",
+            // Die together with qget, even if it is killed with SIGTERM.
+            "--stop-with-process",
+            &std::process::id().to_string(),
+            "--max-connection-per-server",
+            &settings.connections.to_string(),
+            "--split",
+            &settings.split.to_string(),
+            "--max-tries",
+            &settings.max_tries.to_string(),
+            "--retry-wait",
+            &settings.retry_wait.to_string(),
+            "--max-overall-download-limit",
+            &limit,
+            "--save-session",
+            session.to_str().unwrap_or("/tmp/aria2.session"),
+            "--save-session-interval=30",
+        ]);
         if settings.debug_log {
             let log = crate::model::config_dir().join("aria2.log");
             cmd.args([
@@ -170,9 +177,6 @@ impl Aria2 {
         )?;
         Ok(())
     }
-    pub fn global_stat(&self) -> Result<Value> {
-        self.call("aria2.getGlobalStat", json!([]))
-    }
 }
 
 impl Drop for Aria2 {
@@ -211,7 +215,32 @@ impl crate::engine::EngineStatus for Aria2 {
     fn tell_status(&self, gid: &str) -> Result<Value> {
         Aria2::tell_status(self, gid)
     }
-    fn global_stat(&self) -> Result<Value> {
-        Aria2::global_stat(self)
+    fn tell_status_many(&self, gids: &[String]) -> Result<Vec<Value>> {
+        if gids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let calls: Vec<Value> = gids
+            .iter()
+            .map(|g| {
+                serde_json::json!([{
+                    "methodName": "aria2.tellStatus",
+                    "params": [format!("token:{}", self.secret), g]
+                }])
+            })
+            .collect();
+        let r = Aria2::call(self, "system.multicall", serde_json::json!([calls]))?;
+        Ok(r.as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|v| {
+                        if v.is_array() {
+                            v.get(0).cloned().unwrap_or(Value::Null)
+                        } else {
+                            v.clone()
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 }

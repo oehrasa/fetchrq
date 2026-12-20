@@ -118,8 +118,12 @@ pub fn append_verified(
         .append(true)
         .open(log_path(dir))
         .map_err(|e| e.to_string())?;
-    writeln!(f, "{}", serde_json::to_string(&e).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())
+    writeln!(
+        f,
+        "{}",
+        serde_json::to_string(&e).map_err(|e| e.to_string())?
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Walk the chain and check every signature. Returns the number of entries.
@@ -168,7 +172,9 @@ mod tests {
 
         // tamper with the first entry's sha256 -> signature must fail
         let p = log_path(&d);
-        let text = fs::read_to_string(&p).unwrap().replacen(&"a".repeat(64), &"c".repeat(64), 1);
+        let text = fs::read_to_string(&p)
+            .unwrap()
+            .replacen(&"a".repeat(64), &"c".repeat(64), 1);
         fs::write(&p, text).unwrap();
         assert!(verify_log(&d).is_err());
 
