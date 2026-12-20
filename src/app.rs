@@ -273,6 +273,9 @@ impl QgetApp {
     }
 
     fn tick(&mut self, ctx: &egui::Context) {
+        // Always keep the app ticking, even on throttled frames: otherwise no
+        // further repaint is scheduled and the queue/scheduler would stall.
+        ctx.request_repaint_after(Duration::from_millis(500));
         if self.last_tick.elapsed() < Duration::from_millis(1000) {
             return;
         }
@@ -376,16 +379,31 @@ impl QgetApp {
         let now = Local::now().time();
         let mut should_run = false;
         let mut any_scheduled = false;
-        for it in self.queue.iter_mut() {
-            let (Some(s), Some(e)) = (it.start_at.as_deref().and_then(parse_hhmm), it.stop_at.as_deref().and_then(parse_hhmm)) else { continue };
+        let mut to_start: Vec<usize> = Vec::new();
+        for i in 0..self.queue.len() {
+            let it = &mut self.queue[i];
+            let (Some(s), Some(e)) = (
+                it.start_at.as_deref().and_then(parse_hhmm),
+                it.stop_at.as_deref().and_then(parse_hhmm),
+            ) else {
+                continue;
+            };
             any_scheduled = true;
             if in_window(now, s, e) {
                 should_run = true;
-                if it.state == "scheduled" || it.state == "waiting" {
+                if !matches!(
+                    it.state.as_str(),
+                    "downloading" | "verifying" | "complete" | "checksum-failed"
+                ) {
                     it.state = "scheduled".into();
+                    to_start.push(i);
                 }
             } else if matches!(it.state.as_str(), "scheduled" | "downloading" | "paused") {
-                it.state = if it.daily { "scheduled".into() } else { "waiting".into() };
+                it.state = if it.daily {
+                    "scheduled".into()
+                } else {
+                    "waiting".into()
+                };
             }
         }
         if any_scheduled {
@@ -395,6 +413,12 @@ impl QgetApp {
                 } else {
                     let _ = aria.pause_all();
                 }
+            }
+        }
+        // Actually add scheduled items to the engine once the window is open.
+        for i in to_start {
+            if self.aria.is_some() {
+                self.start_item(i);
             }
         }
 
@@ -443,7 +467,6 @@ impl QgetApp {
             save_queue(&self.queue);
             self.dirty = false;
         }
-        ctx.request_repaint_after(Duration::from_millis(500));
     }
 }
 
