@@ -1,6 +1,7 @@
 mod app;
 mod aria2;
 mod checksum;
+mod ipc;
 mod model;
 mod tray;
 mod vlog;
@@ -10,6 +11,9 @@ use std::time::{Duration, Instant};
 fn main() -> eframe::Result {
     app::mark_start();
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--nmhost") {
+        std::process::exit(nmhost());
+    }
     if let Some(pos) = args.iter().position(|a| a == "--resolve") {
         let url = args.get(pos + 1).cloned().unwrap_or_default();
         match checksum::resolve(&url) {
@@ -41,6 +45,75 @@ fn main() -> eframe::Result {
         opts,
         Box::new(|cc| Ok(Box::new(app::QgetApp::new(cc)))),
     )
+}
+
+/// Firefox native-messaging host: stdin/stdout carry `u32 LE length + JSON`.
+fn nmhost() -> i32 {
+    use std::io::{Read, Write};
+    let mut stdin = std::io::stdin();
+    loop {
+        let mut len = [0u8; 4];
+        if stdin.read_exact(&mut len).is_err() {
+            return 0;
+        }
+        let n = u32::from_ne_bytes(len) as usize;
+        if n == 0 || n > 1024 * 1024 {
+            return 1;
+        }
+        let mut buf = vec![0u8; n];
+        if stdin.read_exact(&mut buf).is_err() {
+            return 1;
+        }
+        let req = String::from_utf8_lossy(&buf).to_string();
+        let resp = forward_to_app(&req);
+        let out = resp.as_bytes();
+        let mut stdout = std::io::stdout();
+        let _ = stdout.write_all(&(out.len() as u32).to_ne_bytes());
+        let _ = stdout.write_all(out);
+        let _ = stdout.flush();
+    }
+}
+
+fn forward_to_app(req: &str) -> String {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let path = ipc::socket_path();
+    let mut stream = match UnixStream::connect(&path) {
+        Ok(s) => s,
+        Err(_) => {
+            // Start qget if it isn't running, then wait briefly for its socket.
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+            }
+            let mut found = None;
+            for _ in 0..50 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if let Ok(s) = UnixStream::connect(&path) {
+                    found = Some(s);
+                    break;
+                }
+            }
+            match found {
+                Some(s) => s,
+                None => return r#"{"ok":false,"error":"qget is not running"}"#.to_string(),
+            }
+        }
+    };
+    if writeln!(stream, "{req}").is_err() {
+        return r#"{"ok":false,"error":"cannot send to qget"}"#.to_string();
+    }
+    let mut line = String::new();
+    let _ = BufReader::new(stream).read_line(&mut line);
+    if line.trim().is_empty() {
+        r#"{"ok":false,"error":"no reply from qget"}"#.to_string()
+    } else {
+        line.trim().to_string()
+    }
 }
 
 /// Headless integration test: start aria2, download `url`, wait, optionally verify hash.

@@ -1,0 +1,97 @@
+//! Local IPC for the browser connector.
+//!
+//! qget listens on `$XDG_RUNTIME_DIR/qget.sock` (mode 0600, per-user), speaking
+//! newline-delimited JSON. The Firefox native-messaging host (`qget --nmhost`)
+//! forwards browser requests here.
+
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender};
+
+pub enum IpcMsg {
+    Add {
+        url: String,
+        checksum: Option<String>,
+        filename: Option<String>,
+        reply: Sender<Value>,
+    },
+}
+
+pub fn socket_path() -> PathBuf {
+    let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+    PathBuf::from(dir).join("qget.sock")
+}
+
+pub struct IpcServer {
+    pub path: PathBuf,
+}
+
+impl Drop for IpcServer {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl IpcServer {
+    pub fn start(tx: Sender<IpcMsg>) -> Option<Self> {
+        let path = socket_path();
+        // A stale socket (no listener) must be removed before binding.
+        if path.exists() && UnixStream::connect(&path).is_err() {
+            let _ = std::fs::remove_file(&path);
+        }
+        let listener = UnixListener::bind(&path).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let tx = tx.clone();
+                std::thread::spawn(move || handle(stream, tx));
+            }
+        });
+        Some(Self { path })
+    }
+}
+
+fn handle(stream: UnixStream, tx: Sender<IpcMsg>) {
+    let Ok(reader_stream) = stream.try_clone() else { return };
+    let mut reader = BufReader::new(reader_stream);
+    let mut writer = stream;
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() {
+        return;
+    }
+    let Ok(req) = serde_json::from_str::<Value>(&line) else { return };
+    let cmd = req.get("cmd").and_then(|c| c.as_str()).unwrap_or("");
+    let resp = match cmd {
+        "ping" => json!({"ok": true, "app": "qget"}),
+        "add" => {
+            let (rtx, rrx) = std::sync::mpsc::channel();
+            let msg = IpcMsg::Add {
+                url: req.get("url").and_then(|u| u.as_str()).unwrap_or("").to_string(),
+                checksum: req.get("checksum").and_then(|c| c.as_str()).map(str::to_string),
+                filename: req.get("filename").and_then(|c| c.as_str()).map(str::to_string),
+                reply: rtx,
+            };
+            if tx.send(msg).is_err() {
+                json!({"ok": false, "error": "qget app not available"})
+            } else {
+                rrx.recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap_or_else(|_| json!({"ok": false, "error": "timeout waiting for qget"}))
+            }
+        }
+        "head" => {
+            let url = req.get("url").and_then(|u| u.as_str()).unwrap_or("");
+            match crate::aria2::head_remote(url) {
+                Ok((size, etag, lm)) => json!({"ok": true, "size": size, "etag": etag, "last_modified": lm}),
+                Err(e) => json!({"ok": false, "error": e}),
+            }
+        }
+        _ => json!({"ok": false, "error": "unknown command"}),
+    };
+    let _ = writeln!(writer, "{resp}");
+}

@@ -39,6 +39,8 @@ pub struct QgetApp {
     hash_rx: Receiver<(u64, Option<String>)>,
     resolve_tx: Sender<(u64, Option<(String, String)>)>,
     resolve_rx: Receiver<(u64, Option<(String, String)>)>,
+    ipc_rx: Receiver<crate::ipc::IpcMsg>,
+    _ipc: Option<crate::ipc::IpcServer>,
     finish_done: bool,
     pending_finish: Option<(String, Instant)>,
     _lock: Option<std::fs::File>,
@@ -86,6 +88,12 @@ impl QgetApp {
             (None, None, Some(rx))
         };
         let (tray_tx, tray_rx) = channel();
+        let (ipc_tx, ipc_rx) = channel();
+        let ipc = if lock.is_some() {
+            crate::ipc::IpcServer::start(ipc_tx)
+        } else {
+            None
+        };
         let app = Self {
             settings,
             queue,
@@ -102,6 +110,8 @@ impl QgetApp {
             hash_rx,
             resolve_tx,
             resolve_rx,
+            ipc_rx,
+            _ipc: ipc,
             finish_done: false,
             pending_finish: None,
             _lock: lock,
@@ -176,6 +186,14 @@ impl QgetApp {
         self.message = Some((m.into(), Instant::now()));
     }
 
+    fn spawn_resolve(&self, id: u64, url: String) {
+        let tx = self.resolve_tx.clone();
+        std::thread::spawn(move || {
+            let r = crate::checksum::resolve(&url);
+            let _ = tx.send((id, r));
+        });
+    }
+
     fn add_urls(&mut self) {
         let urls: Vec<String> = self
             .new_url
@@ -208,12 +226,7 @@ impl QgetApp {
         // No hash given? Try to discover one from official APIs / sum files.
         if hash.is_none() {
             for it in self.queue.iter().rev().take(urls.len()) {
-                let (id, url) = (it.id, it.url.clone());
-                let tx = self.resolve_tx.clone();
-                std::thread::spawn(move || {
-                    let r = crate::checksum::resolve(&url);
-                    let _ = tx.send((id, r));
-                });
+                self.spawn_resolve(it.id, it.url.clone());
             }
         }
         let n = urls.len();
@@ -499,6 +512,37 @@ impl QgetApp {
         }
         for m in messages {
             self.say(m);
+        }
+
+        // ---- browser connector requests (Firefox extension via native host)
+        while let Ok(msg) = self.ipc_rx.try_recv() {
+            match msg {
+                crate::ipc::IpcMsg::Add { url, checksum, filename, reply } => {
+                    let _ = filename;
+                    if url.is_empty() {
+                        let _ = reply.send(serde_json::json!({"ok": false, "error": "empty url"}));
+                        continue;
+                    }
+                    let id = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let it = QueueItem::new(
+                        id,
+                        url.clone(),
+                        self.settings.download_dir.clone(),
+                        checksum.clone(),
+                    );
+                    self.queue.push(it);
+                    if checksum.is_none() {
+                        self.spawn_resolve(id, url.clone());
+                    }
+                    self.finish_done = false;
+                    self.dirty = true;
+                    let _ = reply.send(serde_json::json!({"ok": true, "id": id}));
+                    self.say(format!("Added from browser: {url}"));
+                }
+            }
         }
 
         // ---- scheduler
