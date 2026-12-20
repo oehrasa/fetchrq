@@ -34,6 +34,8 @@ pub struct QgetApp {
     new_url: String,
     new_hash: String,
     message: Option<(String, Instant)>,
+    app_log: Vec<String>,
+    engine_log: Vec<String>,
     selected: Option<usize>,
     last_tick: Instant,
     last_clip: String,
@@ -113,6 +115,8 @@ impl QgetApp {
             new_url: String::new(),
             new_hash: String::new(),
             message: None,
+            app_log: Vec::new(),
+            engine_log: Vec::new(),
             selected: None,
             last_tick: Instant::now() - Duration::from_secs(5),
             last_clip: String::new(),
@@ -198,7 +202,13 @@ impl QgetApp {
     }
 
     fn say(&mut self, m: impl Into<String>) {
-        self.message = Some((m.into(), Instant::now()));
+        let m = m.into();
+        self.app_log
+            .push(format!("[{}] {m}", Local::now().format("%H:%M:%S")));
+        if self.app_log.len() > 500 {
+            self.app_log.remove(0);
+        }
+        self.message = Some((m, Instant::now()));
     }
 
     fn spawn_resolve(&self, id: u64, url: String) {
@@ -434,6 +444,51 @@ impl QgetApp {
                         let _ = std::process::Command::new("xdg-open").arg(log).spawn();
                     }
                 });
+            });
+    }
+
+    fn logs_ui(&self, ui: &mut egui::Ui) {
+        ui.separator();
+        egui::CollapsingHeader::new("App log")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Copy").clicked() {
+                        ui.ctx().copy_text(self.app_log.join("\n"));
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .max_height(120.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for line in &self.app_log {
+                            ui.monospace(line);
+                        }
+                    });
+            });
+        egui::CollapsingHeader::new("Engine log (aria2)")
+            .default_open(false)
+            .show(ui, |ui| {
+                let path = crate::model::config_dir().join("aria2.log");
+                ui.horizontal(|ui| {
+                    if ui.button("Copy").clicked() {
+                        ui.ctx().copy_text(self.engine_log.join("\n"));
+                    }
+                    if ui.button("Open file").clicked() {
+                        let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
+                    }
+                    if ui.button("Clear").clicked() {
+                        let _ = std::fs::write(&path, "");
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .max_height(160.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for line in &self.engine_log {
+                            ui.monospace(line);
+                        }
+                    });
             });
     }
 
@@ -722,8 +777,13 @@ impl QgetApp {
             }
         }
 
-        if self.dirty {
-            save_queue(&self.queue);
+        // ---- engine log tail for the Log view
+        let log = crate::model::config_dir().join("aria2.log");
+        if log.exists() {
+            self.engine_log = crate::model::tail_lines(&log, 64 * 1024, 400);
+        }
+
+        if self.dirty {            save_queue(&self.queue);
             self.dirty = false;
         }
     }
@@ -887,6 +947,7 @@ impl eframe::App for QgetApp {
                     self.details_ui(ui, i);
                 }
             }
+            self.logs_ui(ui);
         });
     }
 

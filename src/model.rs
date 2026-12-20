@@ -175,8 +175,7 @@ pub fn remote_changed(
         || (old.2.is_some() && new.2.is_some() && old.2 != new.2)
 }
 
-pub fn sha256_file(path: &str) -> io::Result<String> {
-    use sha2::{Digest, Sha256};
+pub fn sha256_file(path: &str) -> io::Result<String> {    use sha2::{Digest, Sha256};
     let mut f = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
@@ -212,6 +211,18 @@ mod tests {
         assert!(!in_window(t("12:00"), t("22:00"), t("02:00")));
     }
 
+
+    #[test]
+    fn tail_lines_works() {
+        let path = std::env::temp_dir().join(format!("qget-tail-{}.log", std::process::id()));
+        std::fs::write(&path, "a\nb\nc\nd\n").unwrap();
+        assert_eq!(tail_lines(&path, 1 << 20, 10), vec!["a", "b", "c", "d"]);
+        assert_eq!(tail_lines(&path, 1 << 20, 2), vec!["c", "d"]);
+        assert_eq!(tail_lines(&path, 4, 10), vec!["d"]);
+        let _ = std::fs::remove_file(&path);
+        assert!(tail_lines(std::path::Path::new("/nonexistent/x"), 10, 10).is_empty());
+    }
+
     #[test]
     fn remote_change_detection() {
         let old = (Some(100u64), Some("\"a\"".to_string()), Some("Mon".to_string()));
@@ -223,4 +234,27 @@ mod tests {
         assert!(remote_changed(&old, &(Some(100), Some("\"b\"".into()), Some("Mon".into()))));
         assert!(remote_changed(&old, &(Some(100), Some("\"a\"".into()), Some("Tue".into()))));
     }
+}
+
+/// Read at most `max_bytes` from the end of `path` and return up to
+/// `max_lines` complete lines (oldest first). Missing file = empty.
+pub fn tail_lines(path: &std::path::Path, max_bytes: u64, max_lines: usize) -> Vec<String> {
+    use std::io::{Seek, SeekFrom};
+    let Ok(mut f) = File::open(path) else { return Vec::new() };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(max_bytes);
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = String::new();
+    let _ = f.read_to_string(&mut buf);
+    let mut lines: Vec<String> = buf.lines().map(str::to_string).collect();
+    // if we started mid-line, the first line is partial: drop it
+    if start > 0 && !lines.is_empty() {
+        lines.remove(0);
+    }
+    if lines.len() > max_lines {
+        lines = lines.split_off(lines.len() - max_lines);
+    }
+    lines
 }
