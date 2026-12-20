@@ -46,12 +46,24 @@ impl QgetApp {
         }
         let (hash_tx, hash_rx) = channel();
         let lock = Self::take_lock();
-        let (aria, aria_error) = match Aria2::start(&settings) {
-            Ok(a) => (Some(a), None),
-            Err(e) => (None, Some(format!("{e:#}"))),
+        // Never start a second engine: another qget instance owns the lock.
+        let (aria, aria_error) = if lock.is_none() {
+            (
+                None,
+                Some("qget is already running (another instance holds the lock).".to_string()),
+            )
+        } else {
+            match Aria2::start(&settings) {
+                Ok(a) => (Some(a), None),
+                Err(e) => (None, Some(format!("{e:#}"))),
+            }
         };
         let (tray_tx, tray_rx) = channel();
-        let tray_handle = crate::tray::spawn(tray_tx.clone());
+        let tray_handle = if lock.is_some() {
+            crate::tray::spawn(tray_tx.clone())
+        } else {
+            None
+        };
         Self {
             settings,
             queue,

@@ -8,11 +8,17 @@ pub struct Aria2 {
     child: Child,
     port: u16,
     secret: String,
+    agent: ureq::Agent,
 }
 
 impl Aria2 {
     pub fn start(settings: &Settings) -> Result<Self> {
-        let port = 6800u16;
+        // Pick a free ephemeral port instead of a fixed one, so parallel
+        // instances never fight over 6800.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .map(|a| a.port())
+            .unwrap_or(6800);
         let secret = format!(
             "qget{}",
             SystemTime::now()
@@ -43,6 +49,9 @@ impl Aria2 {
                 "--summary-interval=0",
                 "--connect-timeout=15",
                 "--timeout=30",
+                // Die together with qget, even if it is killed with SIGTERM.
+                "--stop-with-process",
+                &std::process::id().to_string(),
                 "--max-connection-per-server",
                 &settings.connections.to_string(),
                 "--split",
@@ -65,6 +74,7 @@ impl Aria2 {
             child,
             port,
             secret,
+            agent: ureq::Agent::new_with_defaults(),
         };
         // wait for the RPC server to come up
         for _ in 0..50 {
@@ -82,7 +92,9 @@ impl Aria2 {
             p.extend(arr.iter().cloned());
         }
         let body = json!({"jsonrpc": "2.0", "id": "qget", "method": method, "params": p});
-        let resp = ureq::post(&format!("http://127.0.0.1:{}/jsonrpc", self.port))
+        let resp = self
+            .agent
+            .post(&format!("http://127.0.0.1:{}/jsonrpc", self.port))
             .header("Content-Type", "application/json")
             .send(body.to_string())
             .context("aria2 RPC request failed")?;
