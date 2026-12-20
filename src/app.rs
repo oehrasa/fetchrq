@@ -74,6 +74,10 @@ pub struct QgetApp {
     window_visible: bool,
     quit_requested: bool,
     tab: Tab,
+    /// Ctrl+N pressed: focus the URL field on the next frame.
+    focus_add: bool,
+    /// Item id awaiting a removal confirmation.
+    confirm_remove: Option<u64>,
 }
 
 impl QgetApp {
@@ -154,6 +158,8 @@ impl QgetApp {
             window_visible: true,
             quit_requested: false,
             tab: Tab::Details,
+            focus_add: false,
+            confirm_remove: None,
         };
         timing("QgetApp::new done");
         app
@@ -904,11 +910,44 @@ impl eframe::App for QgetApp {
         self.handle_tray(&ctx);
         self.tick(&ctx);
 
+        // ---- keyboard shortcuts (ignored while typing in a text field)
+        let typing = ctx.egui_wants_keyboard_input();
+        let (ctrl_n, space, del, ctrl_l) = ctx.input(|i| {
+            (
+                i.modifiers.command && i.key_pressed(egui::Key::N),
+                !typing && i.key_pressed(egui::Key::Space),
+                !typing && i.key_pressed(egui::Key::Delete),
+                i.modifiers.command && i.key_pressed(egui::Key::L),
+            )
+        });
+        if ctrl_n { self.focus_add = true; }
+        if ctrl_l { self.tab = Tab::Log; }
+        if space {
+            if let Some(i) = self.selected {
+                if self.queue.get(i).map(|q| q.state == "downloading").unwrap_or(false) {
+                    self.pause_item(i);
+                } else {
+                    self.start_item(i);
+                }
+            }
+        }
+        if del {
+            if let Some(i) = self.selected {
+                if let Some(q) = self.queue.get(i) {
+                    self.confirm_remove = Some(q.id);
+                }
+            }
+        }
+
         // ---- toolbar
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(3.0);
             ui.horizontal_wrapped(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.new_url).desired_width(280.0).hint_text("https://… (multiple lines allowed)"));
+                let url_edit = ui.add(egui::TextEdit::singleline(&mut self.new_url).desired_width(280.0).hint_text("https://… (multiple lines allowed)"));
+                if self.focus_add {
+                    url_edit.request_focus();
+                    self.focus_add = false;
+                }
                 ui.add(egui::TextEdit::singleline(&mut self.new_hash).desired_width(130.0).hint_text("SHA-256 (optional)"));
                 if ui.button("➕ Add").clicked() {
                     self.add_urls();
@@ -921,7 +960,9 @@ impl eframe::App for QgetApp {
                     if let Some(i) = self.selected { self.pause_item(i); }
                 }
                 if ui.button("⏹ Remove").clicked() {
-                    if let Some(i) = self.selected { self.remove_item(i); }
+                    if let Some(i) = self.selected {
+                        if let Some(q) = self.queue.get(i) { self.confirm_remove = Some(q.id); }
+                    }
                 }
                 if ui.button("↻ Retry").clicked() {
                     if let Some(i) = self.selected { self.retry_item(i); }
@@ -1052,6 +1093,44 @@ impl eframe::App for QgetApp {
                 });
             });
         });
+
+        // ---- removal confirmation
+        if let Some(id) = self.confirm_remove {
+            let data = self
+                .queue
+                .iter()
+                .position(|q| q.id == id)
+                .map(|pos| {
+                    let q = &self.queue[pos];
+                    (pos, q.file_path.clone().unwrap_or_else(|| q.url.clone()))
+                });
+            match data {
+                Some((pos, name)) => {
+                    let mut open = true;
+                    let mut action = 0u8; // 0 none, 1 remove, 2 cancel
+                    egui::Window::new("Remove download?")
+                        .collapsible(false)
+                        .resizable(false)
+                        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                        .open(&mut open)
+                        .show(&ctx, |ui| {
+                            ui.label(format!("Remove {name}?"));
+                            ui.label("The downloaded file is not deleted.");
+                            ui.horizontal(|ui| {
+                                if ui.button("Remove").clicked() { action = 1; }
+                                if ui.button("Cancel").clicked() { action = 2; }
+                            });
+                        });
+                    if action == 1 {
+                        self.remove_item(pos);
+                        self.confirm_remove = None;
+                    } else if action == 2 || !open {
+                        self.confirm_remove = None;
+                    }
+                }
+                None => self.confirm_remove = None,
+            }
+        }
     }
 
     fn on_exit(&mut self) {
