@@ -1089,6 +1089,7 @@ impl QgetApp {
             .and_then(|q| q.verified_hash.clone())
             .unwrap_or_default();
         let log_path = crate::model::config_dir().join("hooks.log");
+        crate::model::rotate_if_big(&log_path, 5 * 1024 * 1024);
         let mut c = std::process::Command::new("sh");
         c.arg("-c")
             .arg(cmd)
