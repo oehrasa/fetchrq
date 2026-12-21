@@ -247,6 +247,45 @@ pub fn sha256_file(path: &str) -> io::Result<String> {
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Read at most `max_bytes` from the end of `path` and return up to
+/// `max_lines` complete lines (oldest first). Missing file = empty.
+pub fn tail_lines(path: &std::path::Path, max_bytes: u64, max_lines: usize) -> Vec<String> {
+    use std::io::{Seek, SeekFrom};
+    let Ok(mut f) = File::open(path) else {
+        return Vec::new();
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(max_bytes);
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = String::new();
+    let _ = f.read_to_string(&mut buf);
+    let mut lines: Vec<String> = buf.lines().map(str::to_string).collect();
+    // if we started mid-line, the first line is partial: drop it
+    if start > 0 && !lines.is_empty() {
+        lines.remove(0);
+    }
+    if lines.len() > max_lines {
+        lines = lines.split_off(lines.len() - max_lines);
+    }
+    lines
+}
+
+/// Rotate `path` to `path.1` when it exceeds `max_bytes` (called before a new
+/// log is opened, so logs never grow without bound).
+pub fn rotate_if_big(path: &std::path::Path, max_bytes: u64) {
+    let Ok(md) = std::fs::metadata(path) else {
+        return;
+    };
+    if md.len() <= max_bytes {
+        return;
+    }
+    let mut rotated = path.as_os_str().to_os_string();
+    rotated.push(".1");
+    let _ = std::fs::rename(path, std::path::PathBuf::from(rotated));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,43 +398,4 @@ mod tests {
             &(Some(100), Some("\"a\"".into()), Some("Tue".into()))
         ));
     }
-}
-
-/// Read at most `max_bytes` from the end of `path` and return up to
-/// `max_lines` complete lines (oldest first). Missing file = empty.
-pub fn tail_lines(path: &std::path::Path, max_bytes: u64, max_lines: usize) -> Vec<String> {
-    use std::io::{Seek, SeekFrom};
-    let Ok(mut f) = File::open(path) else {
-        return Vec::new();
-    };
-    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    let start = len.saturating_sub(max_bytes);
-    if f.seek(SeekFrom::Start(start)).is_err() {
-        return Vec::new();
-    }
-    let mut buf = String::new();
-    let _ = f.read_to_string(&mut buf);
-    let mut lines: Vec<String> = buf.lines().map(str::to_string).collect();
-    // if we started mid-line, the first line is partial: drop it
-    if start > 0 && !lines.is_empty() {
-        lines.remove(0);
-    }
-    if lines.len() > max_lines {
-        lines = lines.split_off(lines.len() - max_lines);
-    }
-    lines
-}
-
-/// Rotate `path` to `path.1` when it exceeds `max_bytes` (called before a new
-/// log is opened, so logs never grow without bound).
-pub fn rotate_if_big(path: &std::path::Path, max_bytes: u64) {
-    let Ok(md) = std::fs::metadata(path) else {
-        return;
-    };
-    if md.len() <= max_bytes {
-        return;
-    }
-    let mut rotated = path.as_os_str().to_os_string();
-    rotated.push(".1");
-    let _ = std::fs::rename(path, std::path::PathBuf::from(rotated));
 }

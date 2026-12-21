@@ -1849,63 +1849,6 @@ fn open_actions(ui: &mut egui::Ui, path: Option<&str>) {
     }
 }
 
-#[cfg(test)]
-mod ui_tests {
-    use super::*;
-
-    #[test]
-    fn scan_finds_matching_file() {
-        let dir = std::env::temp_dir().join(format!("fetchrq-scan-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("sub")).unwrap();
-        let content = b"hello fetchrq";
-        std::fs::write(dir.join("sub/a.bin"), content).unwrap();
-        std::fs::write(dir.join("b.bin"), b"other").unwrap();
-        let h = crate::model::sha256_file(dir.join("sub/a.bin").to_str().unwrap()).unwrap();
-        let index: ScanIndex = Default::default();
-        let found = scan_for_existing(dir.to_str().unwrap(), content.len() as u64, &h, &index);
-        assert_eq!(
-            found,
-            Some(dir.join("sub/a.bin").to_string_lossy().to_string())
-        );
-        assert_eq!(
-            scan_for_existing(
-                dir.to_str().unwrap(),
-                content.len() as u64,
-                &"0".repeat(64),
-                &index
-            ),
-            None
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn scan_is_bounded() {
-        let dir = std::env::temp_dir().join(format!("fetchrq-scan-cap-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        for i in 0..21 {
-            std::fs::write(dir.join(format!("f{i}.bin")), b"same-size!").unwrap();
-        }
-        // 21 same-size candidates exceed the cap of 20 -> give up (None)
-        let index: ScanIndex = Default::default();
-        assert_eq!(
-            scan_for_existing(dir.to_str().unwrap(), 10, &"0".repeat(64), &index),
-            None
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn tab_roundtrip() {
-        for t in [Tab::Details, Tab::Log, Tab::Schedule, Tab::Settings] {
-            assert_eq!(Tab::from_str(t.as_str()), t);
-        }
-        assert_eq!(Tab::from_str("nonsense"), Tab::Details);
-    }
-}
-
 /// Per-directory `(path, size)` index, built once and reused.
 pub type ScanIndex = std::sync::Arc<
     std::sync::Mutex<std::collections::HashMap<String, Vec<(std::path::PathBuf, u64)>>>,
@@ -2041,5 +1984,62 @@ fn window_strip(ui: &mut egui::Ui, start: Option<&str>, stop: Option<&str>) {
     } else {
         band(x(a), rect.right());
         band(rect.left(), x(b));
+    }
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+
+    #[test]
+    fn scan_finds_matching_file() {
+        let dir = std::env::temp_dir().join(format!("fetchrq-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let content = b"hello fetchrq";
+        std::fs::write(dir.join("sub/a.bin"), content).unwrap();
+        std::fs::write(dir.join("b.bin"), b"other").unwrap();
+        let h = crate::model::sha256_file(dir.join("sub/a.bin").to_str().unwrap()).unwrap();
+        let index: ScanIndex = Default::default();
+        let found = scan_for_existing(dir.to_str().unwrap(), content.len() as u64, &h, &index);
+        assert_eq!(
+            found,
+            Some(dir.join("sub/a.bin").to_string_lossy().to_string())
+        );
+        assert_eq!(
+            scan_for_existing(
+                dir.to_str().unwrap(),
+                content.len() as u64,
+                &"0".repeat(64),
+                &index
+            ),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_is_bounded() {
+        let dir = std::env::temp_dir().join(format!("fetchrq-scan-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..21 {
+            std::fs::write(dir.join(format!("f{i}.bin")), b"same-size!").unwrap();
+        }
+        // 21 same-size candidates exceed the cap of 20 -> give up (None)
+        let index: ScanIndex = Default::default();
+        assert_eq!(
+            scan_for_existing(dir.to_str().unwrap(), 10, &"0".repeat(64), &index),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tab_roundtrip() {
+        for t in [Tab::Details, Tab::Log, Tab::Schedule, Tab::Settings] {
+            assert_eq!(Tab::from_str(t.as_str()), t);
+        }
+        assert_eq!(Tab::from_str("nonsense"), Tab::Details);
     }
 }

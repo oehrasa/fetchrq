@@ -134,7 +134,7 @@ mod tests {
         assert_eq!(e.tell_status(&gid).unwrap()["status"], "paused");
         e.unpause(&gid).unwrap();
         assert_eq!(e.tell_status(&gid).unwrap()["status"], "active");
-        let batch = e.tell_status_many(&[gid.clone()]).unwrap();
+        let batch = e.tell_status_many(std::slice::from_ref(&gid)).unwrap();
         assert_eq!(batch.len(), 1);
         e.remove(&gid).unwrap();
         // unknown gid -> Err, never panic
