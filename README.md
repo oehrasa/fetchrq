@@ -109,9 +109,6 @@ cd firefox-extension && node --test test/checksum-utils.test.js
 cargo test -- --ignored
 ```
 
-See [BENCHMARK.md](BENCHMARK.md) for speed/memory comparisons (all engines
-saturate a throttled link; differences in earlier internet tests were link variance).
-
 ## Known limitations
 
 - HTTP/HTTPS/FTP only (no torrents)

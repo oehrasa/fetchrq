@@ -23,7 +23,3 @@
   detection, native-messaging host, signed builds
 - CLI: `--add <url> [sha256] [--no-launch]`, `--resolve <url>`,
   `--selftest <url> [sha256]`, `--nmhost`, `--help`
-
-### Notes
-- Internet speed tests are noisy; see BENCHMARK.md for the controlled result
-  (all engines saturate a throttled link).
