@@ -46,7 +46,7 @@ impl Aria2 {
             .map(|a| a.port())
             .unwrap_or(6800);
         let secret = format!(
-            "qget{}",
+            "fetchrq{}",
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis())
@@ -80,7 +80,7 @@ impl Aria2 {
             "--summary-interval=0",
             "--connect-timeout=15",
             "--timeout=30",
-            // Die together with qget, even if it is killed with SIGTERM.
+            // Die together with fetchrq, even if it is killed with SIGTERM.
             "--stop-with-process",
             &std::process::id().to_string(),
             "--max-connection-per-server",
@@ -131,7 +131,7 @@ impl Aria2 {
         if let Some(arr) = params.as_array() {
             p.extend(arr.iter().cloned());
         }
-        let body = json!({"jsonrpc": "2.0", "id": "qget", "method": method, "params": p});
+        let body = json!({"jsonrpc": "2.0", "id": "fetchrq", "method": method, "params": p});
         let resp = self
             .agent
             .post(&format!("http://127.0.0.1:{}/jsonrpc", self.port))

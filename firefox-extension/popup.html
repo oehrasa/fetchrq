@@ -13,13 +13,13 @@
   </style>
 </head>
 <body>
-  <h4 style="margin:4px 0">qget connector</h4>
+  <h4 style="margin:4px 0">fetchrq connector</h4>
   <label><input type="checkbox" id="enabled" /> Intercept downloads</label>
   <label>Minimum size: <input type="number" id="minSize" min="1" step="1" /> MB</label>
   <label><input type="checkbox" id="unknown" /> Also intercept unknown sizes</label>
   <label>Only these extensions: <input type="text" id="exts" placeholder=".iso,.zip,.tar.gz (empty = all)" /></label>
   <hr />
-  <button id="send">Send current page to qget</button>
+  <button id="send">Send current page to fetchrq</button>
   <button id="test">Test connection</button>
   <button id="grant">Enable page checksum detection</button>
   <div id="out"></div>

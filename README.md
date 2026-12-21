@@ -1,18 +1,18 @@
-# qget
+# fetchrq
 
-[![CI](https://github.com/oehrasa/qget/actions/workflows/ci.yml/badge.svg)](https://github.com/oehrasa/qget/actions/workflows/ci.yml)
+[![CI](https://github.com/oehrasa/fetchrq/actions/workflows/ci.yml/badge.svg)](https://github.com/oehrasa/fetchrq/actions/workflows/ci.yml)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 
 **A small Linux download manager with a reliable scheduler and mandatory SHA-256
 verification**, built in Rust (egui) on top of [aria2](https://aria2.github.io/) via JSON-RPC.
 
-![qget screenshot](docs/screenshot.png)
+![fetchrq screenshot](docs/screenshot.png)
 
 ## Why
 
 Most download managers trust a partial transfer: interrupt and resume a
 multi-segment download and it may still call the file "complete" even when a
-segment is corrupt (right size, wrong bytes). qget was written after exactly
+segment is corrupt (right size, wrong bytes). fetchrq was written after exactly
 that happened with several ISOs:
 
 - **Verification is not optional** - every download carries an expected
@@ -37,7 +37,7 @@ that happened with several ISOs:
 - Signed verification log (ed25519, hash-chained) of everything verified
 - Content dedupe: skip the download when the same size+SHA-256 is already local
 - Clipboard monitor, per-item notifications, finish actions (notify / suspend /
-  shutdown / custom command with `QGET_LAST_*` env vars)
+  shutdown / custom command with `FETCHRQ_LAST_*` env vars)
 - Tray icon (StatusNotifier): close to tray, show/hide, pause/resume all, quit
 - Firefox connector extension: intercept downloads above a size threshold,
   extension allowlist, unknown-size option, page checksum detection
@@ -46,7 +46,7 @@ that happened with several ISOs:
 ## Install (user)
 
 ```bash
-./scripts/install.sh          # builds, installs ~/.local/bin/qget + desktop entry
+./scripts/install.sh          # builds, installs ~/.local/bin/fetchrq + desktop entry
 ```
 
 The Firefox connector is optional:
@@ -59,25 +59,25 @@ The Firefox connector is optional:
 ## Usage
 
 ```bash
-qget                              # GUI
-qget --add <url> [sha256]          # hand a download to the running instance
-qget --add <url> --no-launch       # …never start the GUI if it's not running
-qget --resolve <url>              # discover a published checksum
-qget --selftest <url> [sha256]     # headless engine test
-qget --help
+fetchrq                              # GUI
+fetchrq --add <url> [sha256]          # hand a download to the running instance
+fetchrq --add <url> --no-launch       # …never start the GUI if it's not running
+fetchrq --resolve <url>              # discover a published checksum
+fetchrq --selftest <url> [sha256]     # headless engine test
+fetchrq --help
 ```
 
 ## Configuration
 
 | Path | Contents |
 | --- | --- |
-| `~/.config/qget/config.json` | settings |
-| `~/.config/qget/queue.json` | download queue |
-| `~/.config/qget/aria2.session` | aria2 resume session |
-| `~/.config/qget/verification.log.jsonl` | signed verification log |
-| `~/.config/qget/signing.key` | ed25519 key for the log (0600) |
+| `~/.config/fetchrq/config.json` | settings |
+| `~/.config/fetchrq/queue.json` | download queue |
+| `~/.config/fetchrq/aria2.session` | aria2 resume session |
+| `~/.config/fetchrq/verification.log.jsonl` | signed verification log |
+| `~/.config/fetchrq/signing.key` | ed25519 key for the log (0600) |
 
-`QGET_TIMING=1 qget` prints startup timings (eframe init, tray, aria2 RPC).
+`FETCHRQ_TIMING=1 fetchrq` prints startup timings (eframe init, tray, aria2 RPC).
 
 ## Architecture
 
@@ -115,7 +115,7 @@ saturate a throttled link; differences in earlier internet tests were link varia
 ## Known limitations
 
 - HTTP/HTTPS/FTP only (no torrents)
-- The scheduler runs only while qget is open
+- The scheduler runs only while fetchrq is open
 - Engine settings (connections, split) apply to new downloads unless the engine is restarted
 - Firefox connector needs a signed XPI for a permanent install
 

@@ -6,9 +6,33 @@ use std::path::PathBuf;
 
 pub fn config_dir() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    let dir = PathBuf::from(home).join(".config/qget");
+    let dir = PathBuf::from(&home).join(".config/fetchrq");
+    // One-time migration after the rename: keep queue, signed log and key.
+    migrate_config_dir(&PathBuf::from(home).join(".config/qget"), &dir);
     let _ = fs::create_dir_all(&dir);
     dir
+}
+
+/// Copy `old` to `new` once, only when `new` doesn't exist yet.
+pub fn migrate_config_dir(old: &std::path::Path, new: &std::path::Path) {
+    if new.exists() || !old.exists() {
+        return;
+    }
+    let _ = copy_dir(old, new);
+}
+
+fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for e in fs::read_dir(src)? {
+        let e = e?;
+        let to = dst.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            copy_dir(&e.path(), &to)?;
+        } else {
+            fs::copy(e.path(), &to)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -141,7 +165,14 @@ pub fn load_settings() -> Settings {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
     let home = std::env::var("HOME").unwrap_or_default();
-    s.download_dir = migrate_download_dir(&s.download_dir, &home);
+    let migrated = migrate_download_dir(&s.download_dir, &home);
+    if migrated != s.download_dir {
+        // Persist the migration so the file matches what the app uses.
+        s.download_dir = migrated;
+        if let Ok(j) = serde_json::to_string_pretty(&s) {
+            let _ = fs::write(config_dir().join("config.json"), j);
+        }
+    }
     s
 }
 
@@ -239,7 +270,7 @@ mod tests {
 
     #[test]
     fn tail_lines_works() {
-        let path = std::env::temp_dir().join(format!("qget-tail-{}.log", std::process::id()));
+        let path = std::env::temp_dir().join(format!("fetchrq-tail-{}.log", std::process::id()));
         std::fs::write(&path, "a\nb\nc\nd\n").unwrap();
         assert_eq!(tail_lines(&path, 1 << 20, 10), vec!["a", "b", "c", "d"]);
         assert_eq!(tail_lines(&path, 1 << 20, 2), vec!["c", "d"]);
@@ -249,17 +280,48 @@ mod tests {
     }
 
     #[test]
+    fn config_dir_migration_copies_once() {
+        let base = std::env::temp_dir().join(format!("fetchrq-mig-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let old = base.join("old");
+        let new = base.join("new");
+        fs::create_dir_all(old.join("sub")).unwrap();
+        fs::write(old.join("config.json"), "{}").unwrap();
+        fs::write(old.join("sub/x"), "y").unwrap();
+        migrate_config_dir(&old, &new);
+        assert!(new.join("config.json").exists());
+        assert!(new.join("sub/x").exists());
+        // A second call must never overwrite newer data.
+        fs::write(new.join("config.json"), "{\"kept\":1}").unwrap();
+        migrate_config_dir(&old, &new);
+        assert_eq!(
+            fs::read_to_string(new.join("config.json")).unwrap(),
+            "{\"kept\":1}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn download_dir_migration() {
         let home = "/home/u";
-        assert_eq!(migrate_download_dir("/home/u/Downloads/isos", home), "/home/u/Downloads");
-        assert_eq!(migrate_download_dir("/home/u/Downloads", home), "/home/u/Downloads");
+        assert_eq!(
+            migrate_download_dir("/home/u/Downloads/isos", home),
+            "/home/u/Downloads"
+        );
+        assert_eq!(
+            migrate_download_dir("/home/u/Downloads", home),
+            "/home/u/Downloads"
+        );
         assert_eq!(migrate_download_dir("/data/dl", home), "/data/dl");
-        assert_eq!(migrate_download_dir("/other/Downloads/isos", home), "/other/Downloads/isos");
+        assert_eq!(
+            migrate_download_dir("/other/Downloads/isos", home),
+            "/other/Downloads/isos"
+        );
     }
 
     #[test]
     fn rotation_caps_logs() {
-        let path = std::env::temp_dir().join(format!("qget-rot-{}.log", std::process::id()));
+        let path = std::env::temp_dir().join(format!("fetchrq-rot-{}.log", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}.1", path.display()));
         std::fs::write(&path, vec![b'x'; 100]).unwrap();

@@ -157,7 +157,7 @@ mod tests {
     use super::*;
 
     fn tmpdir() -> PathBuf {
-        let d = std::env::temp_dir().join(format!("qget-vlog-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("fetchrq-vlog-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d

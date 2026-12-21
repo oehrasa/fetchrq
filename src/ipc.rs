@@ -1,7 +1,7 @@
 //! Local IPC for the browser connector.
 //!
-//! qget listens on `$XDG_RUNTIME_DIR/qget.sock` (mode 0600, per-user), speaking
-//! newline-delimited JSON. The Firefox native-messaging host (`qget --nmhost`)
+//! fetchrq listens on `$XDG_RUNTIME_DIR/fetchrq.sock` (mode 0600, per-user), speaking
+//! newline-delimited JSON. The Firefox native-messaging host (`fetchrq --nmhost`)
 //! forwards browser requests here.
 
 use serde_json::{Value, json};
@@ -21,7 +21,7 @@ pub enum IpcMsg {
 
 pub fn socket_path() -> PathBuf {
     let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(dir).join("qget.sock")
+    PathBuf::from(dir).join("fetchrq.sock")
 }
 
 pub struct IpcServer {
@@ -75,7 +75,7 @@ fn handle(stream: UnixStream, tx: Sender<IpcMsg>) {
     };
     let cmd = req.get("cmd").and_then(|c| c.as_str()).unwrap_or("");
     let resp = match cmd {
-        "ping" => json!({"ok": true, "app": "qget"}),
+        "ping" => json!({"ok": true, "app": "fetchrq"}),
         "add" => {
             let (rtx, rrx) = std::sync::mpsc::channel();
             let msg = IpcMsg::Add {
@@ -95,10 +95,12 @@ fn handle(stream: UnixStream, tx: Sender<IpcMsg>) {
                 reply: rtx,
             };
             if tx.send(msg).is_err() {
-                json!({"ok": false, "error": "qget app not available"})
+                json!({"ok": false, "error": "fetchrq app not available"})
             } else {
                 rrx.recv_timeout(std::time::Duration::from_secs(10))
-                    .unwrap_or_else(|_| json!({"ok": false, "error": "timeout waiting for qget"}))
+                    .unwrap_or_else(
+                        |_| json!({"ok": false, "error": "timeout waiting for fetchrq"}),
+                    )
             }
         }
         "head" => {
@@ -132,7 +134,7 @@ mod tests {
     #[test]
     fn ping_over_socket() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let path = std::env::temp_dir().join(format!("qget-ipc-{}.sock", std::process::id()));
+        let path = std::env::temp_dir().join(format!("fetchrq-ipc-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let srv = IpcServer::start_at(path.clone(), tx).unwrap();
         let reply = roundtrip(&path, r#"{"cmd":"ping"}"#);
@@ -146,7 +148,8 @@ mod tests {
     #[test]
     fn add_is_forwarded_to_the_app() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let path = std::env::temp_dir().join(format!("qget-ipc-add-{}.sock", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("fetchrq-ipc-add-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let srv = IpcServer::start_at(path.clone(), tx).unwrap();
         let path2 = path.clone();

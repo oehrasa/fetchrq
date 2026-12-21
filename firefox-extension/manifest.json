@@ -1,11 +1,11 @@
 {
   "manifest_version": 3,
-  "name": "qget connector",
-  "version": "0.2.3",
-  "description": "Send downloads to qget and offer published SHA-256 checksums.",
+  "name": "fetchrq connector",
+  "version": "0.3.0",
+  "description": "Send downloads to fetchrq and offer published SHA-256 checksums.",
   "browser_specific_settings": {
     "gecko": {
-      "id": "qget@oehrasa.local",
+      "id": "fetchrq@oehrasa.local",
       "strict_min_version": "128.0"
     }
   },
@@ -29,7 +29,7 @@
     "open_in_tab": false
   },
   "action": {
-    "default_title": "qget",
+    "default_title": "fetchrq",
     "default_popup": "popup.html"
   }
 }

@@ -10,13 +10,13 @@ pub enum TrayAction {
     Available(bool),
 }
 
-pub struct QgetTray {
+pub struct FetchrqTray {
     pub tx: Sender<TrayAction>,
 }
 
-impl ksni::Tray for QgetTray {
+impl ksni::Tray for FetchrqTray {
     fn id(&self) -> String {
-        "qget".into()
+        "fetchrq".into()
     }
 
     fn icon_name(&self) -> String {
@@ -24,7 +24,7 @@ impl ksni::Tray for QgetTray {
     }
 
     fn title(&self) -> String {
-        "qget".into()
+        "fetchrq".into()
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
@@ -36,7 +36,7 @@ impl ksni::Tray for QgetTray {
         vec![
             StandardItem {
                 label: "Show / Hide".into(),
-                activate: Box::new(|t: &mut QgetTray| {
+                activate: Box::new(|t: &mut FetchrqTray| {
                     let _ = t.tx.send(TrayAction::ToggleWindow);
                 }),
                 ..Default::default()
@@ -44,7 +44,7 @@ impl ksni::Tray for QgetTray {
             .into(),
             StandardItem {
                 label: "Pause all".into(),
-                activate: Box::new(|t: &mut QgetTray| {
+                activate: Box::new(|t: &mut FetchrqTray| {
                     let _ = t.tx.send(TrayAction::PauseAll);
                 }),
                 ..Default::default()
@@ -52,7 +52,7 @@ impl ksni::Tray for QgetTray {
             .into(),
             StandardItem {
                 label: "Resume all".into(),
-                activate: Box::new(|t: &mut QgetTray| {
+                activate: Box::new(|t: &mut FetchrqTray| {
                     let _ = t.tx.send(TrayAction::ResumeAll);
                 }),
                 ..Default::default()
@@ -61,7 +61,7 @@ impl ksni::Tray for QgetTray {
             MenuItem::Separator,
             StandardItem {
                 label: "Quit".into(),
-                activate: Box::new(|t: &mut QgetTray| {
+                activate: Box::new(|t: &mut FetchrqTray| {
                     let _ = t.tx.send(TrayAction::Quit);
                 }),
                 ..Default::default()
@@ -71,12 +71,12 @@ impl ksni::Tray for QgetTray {
     }
 }
 
-pub fn spawn(tx: Sender<TrayAction>) -> Option<ksni::blocking::Handle<QgetTray>> {
+pub fn spawn(tx: Sender<TrayAction>) -> Option<ksni::blocking::Handle<FetchrqTray>> {
     use ksni::blocking::TrayMethods;
-    match (QgetTray { tx }).spawn() {
+    match (FetchrqTray { tx }).spawn() {
         Ok(h) => Some(h),
         Err(e) => {
-            eprintln!("qget: tray icon unavailable: {e}");
+            eprintln!("fetchrq: tray icon unavailable: {e}");
             None
         }
     }

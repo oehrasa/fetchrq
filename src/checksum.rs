@@ -4,7 +4,7 @@
 //! 2. standard checksum files next to the file (`SHA256SUMS`,
 //!    `<filename>.sha256`, ...), matched by filename.
 //!
-//! Deliberately no HTML scraping: if neither source yields a hash, qget says
+//! Deliberately no HTML scraping: if neither source yields a hash, fetchrq says
 //! so (the item stays unverified) instead of guessing.
 
 fn normalize_hex(h: &str) -> Option<String> {

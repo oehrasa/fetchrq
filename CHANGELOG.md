@@ -17,7 +17,7 @@
 - Clipboard monitor for URLs
 - Tray icon (StatusNotifier): hide-to-tray, show/hide, pause/resume all, quit
 - Finish actions: notify, suspend, shutdown, or a custom command (env vars
-  QGET_LAST_FILE/DIR/HASH), with a 30 s cancellable countdown
+  FETCHRQ_LAST_FILE/DIR/HASH), with a 30 s cancellable countdown
 - Firefox connector extension: intercepts downloads over a size threshold,
   optional extension allowlist and unknown-size interception, page checksum
   detection, native-messaging host, signed builds

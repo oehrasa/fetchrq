@@ -25,7 +25,7 @@ pub trait VerificationLog: Send + Sync {
     fn public_key(&self) -> Result<String, String>;
 }
 
-/// ed25519-signed, hash-chained log stored in the qget config directory.
+/// ed25519-signed, hash-chained log stored in the fetchrq config directory.
 pub struct SignedLog {
     pub dir: std::path::PathBuf,
 }
@@ -105,7 +105,7 @@ mod tests {
         assert_eq!(src.resolve("https://x").unwrap().0.len(), 64);
 
         let n = Arc::new(RecordingNotifier(Mutex::new(Vec::new())));
-        n.notify("qget", "done");
-        assert_eq!(n.0.lock().unwrap().as_slice(), ["qget: done"]);
+        n.notify("fetchrq", "done");
+        assert_eq!(n.0.lock().unwrap().as_slice(), ["fetchrq: done"]);
     }
 }

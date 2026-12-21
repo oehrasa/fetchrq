@@ -1262,6 +1262,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "fetchrq"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "chrono",
+ "ed25519-dalek",
+ "eframe",
+ "egui",
+ "fs2",
+ "ksni",
+ "notify-rust",
+ "serde",
+ "serde_json",
+ "sha2",
+ "ureq",
+]
+
+[[package]]
 name = "fiat-crypto"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2926,25 +2945,6 @@ name = "pxfm"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9d5207175643fe365c695fd1305b42d6092df342c55a9e9468fed7f65b6ad54f"
-
-[[package]]
-name = "qget"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arboard",
- "chrono",
- "ed25519-dalek",
- "eframe",
- "egui",
- "fs2",
- "ksni",
- "notify-rust",
- "serde",
- "serde_json",
- "sha2",
- "ureq",
-]
 
 [[package]]
 name = "quick-error"

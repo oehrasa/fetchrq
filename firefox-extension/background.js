@@ -1,7 +1,7 @@
-// qget connector: intercepts Firefox downloads above a size threshold and
-// hands them to the running qget instance through the native-messaging host.
+// fetchrq connector: intercepts Firefox downloads above a size threshold and
+// hands them to the running fetchrq instance through the native-messaging host.
 
-const HOST = "com.qget.connector";
+const HOST = "com.fetchrq.connector";
 let port = null;
 
 function getPort() {
@@ -24,7 +24,7 @@ function call(msg, timeoutMs = 10000) {
     }
     const timer = setTimeout(() => {
       p.onMessage.removeListener(onMsg);
-      reject(new Error("timeout talking to qget"));
+      reject(new Error("timeout talking to fetchrq"));
     }, timeoutMs);
     function onMsg(m) {
       clearTimeout(timer);
@@ -64,17 +64,17 @@ browser.downloads.onCreated.addListener(async (item) => {  try {
     // Unknown size: only if the user asked for it.
     if (size ? size < minSize : !interceptUnknown) return;
     const checksum = await pageChecksum(item.referrer, filename);
-    // Ask qget first: only cancel the browser download once qget accepted it,
+    // Ask fetchrq first: only cancel the browser download once fetchrq accepted it,
     // otherwise a broken native host would silently lose the download.
     let result;
     try {
       result = await call({ cmd: "add", url: item.url, filename, checksum });
     } catch (e) {
-      console.warn("qget unreachable, keeping the browser download:", e);
+      console.warn("fetchrq unreachable, keeping the browser download:", e);
       return;
     }
     if (!result || !result.ok) {
-      console.warn("qget refused the download, keeping the browser one:", result);
+      console.warn("fetchrq refused the download, keeping the browser one:", result);
       return;
     }
     try {
@@ -87,7 +87,7 @@ browser.downloads.onCreated.addListener(async (item) => {  try {
     });
     bumpBadge();
   } catch (e) {
-    console.error("qget connector:", e);
+    console.error("fetchrq connector:", e);
   }
 });
 

@@ -1,10 +1,10 @@
 [Desktop Entry]
-Name=qget
+Name=fetchrq
 Comment=Download manager with scheduler and checksum verification
-Exec=qget
+Exec=fetchrq
 Icon=document-save
 Terminal=false
 StartupNotify=true
-StartupWMClass=qget
+StartupWMClass=fetchrq
 Type=Application
 Categories=Network;FileTransfer;Qt;

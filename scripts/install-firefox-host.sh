@@ -1,29 +1,29 @@
 #!/bin/sh
-# Registers qget as a Firefox native-messaging host for the qget-connector
-# extension (extension id: qget@oehrasa.local).
+# Registers fetchrq as a Firefox native-messaging host for the fetchrq-connector
+# extension (extension id: fetchrq@oehrasa.local).
 set -eu
-QGET_BIN="${QGET_BIN:-$(command -v qget || echo "$HOME/Projects/qget/target/release/qget")}"
-WRAPPER="$HOME/.local/bin/qget-nmhost"
+FETCHRQ_BIN="${FETCHRQ_BIN:-$(command -v fetchrq || echo "$HOME/Projects/fetchrq/target/release/fetchrq")}"
+WRAPPER="$HOME/.local/bin/fetchrq-nmhost"
 HOST_DIR="$HOME/.mozilla/native-messaging-hosts"
 
 mkdir -p "$(dirname "$WRAPPER")" "$HOST_DIR"
 
 cat > "$WRAPPER" <<EOF
 #!/bin/sh
-exec "$QGET_BIN" --nmhost
+exec "$FETCHRQ_BIN" --nmhost
 EOF
 chmod +x "$WRAPPER"
 
-cat > "$HOST_DIR/com.qget.connector.json" <<EOF
+cat > "$HOST_DIR/com.fetchrq.connector.json" <<EOF
 {
-  "name": "com.qget.connector",
-  "description": "qget download connector",
+  "name": "com.fetchrq.connector",
+  "description": "fetchrq download connector",
   "path": "$WRAPPER",
   "type": "stdio",
-  "allowed_extensions": ["qget@oehrasa.local"]
+  "allowed_extensions": ["fetchrq@oehrasa.local"]
 }
 EOF
 
-echo "Installed $HOST_DIR/com.qget.connector.json"
+echo "Installed $HOST_DIR/com.fetchrq.connector.json"
 echo "  host wrapper -> $WRAPPER"
-echo "  qget binary  -> $QGET_BIN"
+echo "  fetchrq binary  -> $FETCHRQ_BIN"

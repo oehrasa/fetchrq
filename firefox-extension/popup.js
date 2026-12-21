@@ -32,7 +32,7 @@ document.getElementById("test").addEventListener("click", async () => {
   out.textContent = "Testing…";
   try {
     const r = await browser.runtime.sendMessage({ cmd: "ping" });
-    out.textContent = "qget says: " + JSON.stringify(r);
+    out.textContent = "fetchrq says: " + JSON.stringify(r);
   } catch (e) {
     out.textContent = "Failed: " + e.message;
   }
@@ -64,7 +64,7 @@ document.getElementById("send").addEventListener("click", async () => {
   out.textContent = "Sending " + tab.url + " …";
   try {
     const r = await browser.runtime.sendMessage({ cmd: "add", url: tab.url });
-    out.textContent = "qget: " + JSON.stringify(r);
+    out.textContent = "fetchrq: " + JSON.stringify(r);
   } catch (e) {
     out.textContent = "Failed: " + e.message;
   }

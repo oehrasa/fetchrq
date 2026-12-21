@@ -15,14 +15,14 @@ fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "qget - verified download manager\n\nUsage:\n  qget                          open the GUI\n  qget --add <url> [sha256]     send a download to the running instance\n                                (add --no-launch to never open the GUI)\n  qget --resolve <url>         discover a published checksum\n  qget --selftest <url> [sha256]  headless engine test\n  qget --nmhost                Firefox native messaging host"
+            "fetchrq - verified download manager\n\nUsage:\n  fetchrq                          open the GUI\n  fetchrq --add <url> [sha256]     send a download to the running instance\n                                (add --no-launch to never open the GUI)\n  fetchrq --resolve <url>         discover a published checksum\n  fetchrq --selftest <url> [sha256]  headless engine test\n  fetchrq --nmhost                Firefox native messaging host"
         );
         return eframe::Result::Ok(());
     }
     if let Some(pos) = args.iter().position(|a| a == "--add") {
         let url = args.get(pos + 1).cloned().unwrap_or_default();
         if url.is_empty() {
-            eprintln!("usage: qget --add <url> [sha256]");
+            eprintln!("usage: fetchrq --add <url> [sha256]");
             std::process::exit(2);
         }
         let checksum = args.get(pos + 2).cloned();
@@ -64,13 +64,13 @@ fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(size)
-            .with_title("qget"),
+            .with_title("fetchrq"),
         ..Default::default()
     };
     eframe::run_native(
-        "qget",
+        "fetchrq",
         opts,
-        Box::new(|cc| Ok(Box::new(app::QgetApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(app::FetchrqApp::new(cc)))),
     )
 }
 
@@ -109,7 +109,7 @@ fn forward_to_app(req: &str, launch_if_needed: bool) -> String {
     let mut stream = match UnixStream::connect(&path) {
         Ok(s) => s,
         Err(_) => {
-            // Start qget if it isn't running, then wait briefly for its socket.
+            // Start fetchrq if it isn't running, then wait briefly for its socket.
             if launch_if_needed && let Ok(exe) = std::env::current_exe() {
                 let _ = std::process::Command::new(exe)
                     .stdin(std::process::Stdio::null())
@@ -127,17 +127,17 @@ fn forward_to_app(req: &str, launch_if_needed: bool) -> String {
             }
             match found {
                 Some(s) => s,
-                None => return r#"{"ok":false,"error":"qget is not running"}"#.to_string(),
+                None => return r#"{"ok":false,"error":"fetchrq is not running"}"#.to_string(),
             }
         }
     };
     if writeln!(stream, "{req}").is_err() {
-        return r#"{"ok":false,"error":"cannot send to qget"}"#.to_string();
+        return r#"{"ok":false,"error":"cannot send to fetchrq"}"#.to_string();
     }
     let mut line = String::new();
     let _ = BufReader::new(stream).read_line(&mut line);
     if line.trim().is_empty() {
-        r#"{"ok":false,"error":"no reply from qget"}"#.to_string()
+        r#"{"ok":false,"error":"no reply from fetchrq"}"#.to_string()
     } else {
         line.trim().to_string()
     }
@@ -146,10 +146,10 @@ fn forward_to_app(req: &str, launch_if_needed: bool) -> String {
 /// Headless integration test: start aria2, download `url`, wait, optionally verify hash.
 fn selftest(url: &str, expected: Option<String>) -> i32 {
     if url.is_empty() {
-        eprintln!("usage: qget --selftest <url> [sha256]");
+        eprintln!("usage: fetchrq --selftest <url> [sha256]");
         return 2;
     }
-    let dir = "/tmp/opencode/qget-test";
+    let dir = "/tmp/opencode/fetchrq-test";
     let _ = std::fs::create_dir_all(dir);
     let settings = model::Settings {
         download_dir: dir.to_string(),

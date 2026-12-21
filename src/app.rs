@@ -20,9 +20,9 @@ pub fn mark_start() {
 }
 
 fn timing(label: &str) {
-    if std::env::var_os("QGET_TIMING").is_some() {
+    if std::env::var_os("FETCHRQ_TIMING").is_some() {
         let ms = START.get().map(|t| t.elapsed().as_millis()).unwrap_or(0);
-        eprintln!("[qget timing] {label}: {ms} ms since start");
+        eprintln!("[fetchrq timing] {label}: {ms} ms since start");
     }
 }
 
@@ -72,7 +72,7 @@ impl Tab {
     }
 }
 
-pub struct QgetApp {
+pub struct FetchrqApp {
     settings: Settings,
     queue: Vec<QueueItem>,
     aria: Option<Box<dyn DownloadEngine>>,
@@ -125,7 +125,7 @@ pub struct QgetApp {
     scan_index: ScanIndex,
 }
 
-impl QgetApp {
+impl FetchrqApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         timing("ui initialized (eframe is up)");
         let settings = load_settings();
@@ -145,11 +145,11 @@ impl QgetApp {
         let (resolve_tx, resolve_rx) = channel();
         let (dedupe_tx, dedupe_rx) = channel();
         let lock = Self::take_lock();
-        // Never start a second engine: another qget instance owns the lock.
+        // Never start a second engine: another fetchrq instance owns the lock.
         let (aria, aria_error, aria_rx) = if lock.is_none() {
             (
                 None,
-                Some("qget is already running (another instance holds the lock).".to_string()),
+                Some("fetchrq is already running (another instance holds the lock).".to_string()),
                 None,
             )
         } else {
@@ -223,7 +223,7 @@ impl QgetApp {
                 std::sync::Mutex::new(std::collections::HashMap::new()),
             ),
         };
-        timing("QgetApp::new done");
+        timing("FetchrqApp::new done");
         app
     }
 
@@ -278,7 +278,7 @@ impl QgetApp {
 
     fn take_lock() -> Option<std::fs::File> {
         use fs2::FileExt;
-        let path = crate::model::config_dir().join("qget.lock");
+        let path = crate::model::config_dir().join("fetchrq.lock");
         let f = std::fs::File::create(path).ok()?;
         if f.try_lock_exclusive().is_ok() {
             Some(f)
@@ -846,7 +846,8 @@ impl QgetApp {
                         Err(e) => self.say(format!("Verified, but log write failed: {e}")),
                     }
                     let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-                    self.notifier.notify("qget", &format!("Verified: {name}"));
+                    self.notifier
+                        .notify("fetchrq", &format!("Verified: {name}"));
                 }
                 None if self.queue[pos].retry_count == 0 => {
                     // one automatic retry from scratch: a bad partial is worthless
@@ -945,7 +946,7 @@ impl QgetApp {
                         "Already present locally: {name} - skipped download"
                     ));
                     self.notifier
-                        .notify("qget", &format!("Already present: {name}"));
+                        .notify("fetchrq", &format!("Already present: {name}"));
                 }
                 None => self.start_item_now(idx),
             }
@@ -1025,7 +1026,7 @@ impl QgetApp {
                     self.pending_finish = Some((a, Instant::now() + Duration::from_secs(30)));
                 }
                 None => {
-                    self.notifier.notify("qget", "All downloads finished");
+                    self.notifier.notify("fetchrq", "All downloads finished");
                 }
             }
         }
@@ -1101,10 +1102,10 @@ impl QgetApp {
         let mut c = std::process::Command::new("sh");
         c.arg("-c")
             .arg(cmd)
-            .env("QGET_LAST_FILE", &file)
-            .env("QGET_LAST_DIR", &dir)
-            .env("QGET_LAST_HASH", &hash)
-            .env("QGET_QUEUE_COUNT", self.queue.len().to_string());
+            .env("FETCHRQ_LAST_FILE", &file)
+            .env("FETCHRQ_LAST_DIR", &dir)
+            .env("FETCHRQ_LAST_HASH", &hash)
+            .env("FETCHRQ_QUEUE_COUNT", self.queue.len().to_string());
         if let Ok(f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -1151,7 +1152,9 @@ impl QgetApp {
             self.dirty = true;
         }
         ui.separator();
-        ui.label("The scheduler runs while qget is open. Leave the times empty for no schedule.");
+        ui.label(
+            "The scheduler runs while fetchrq is open. Leave the times empty for no schedule.",
+        );
     }
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
@@ -1262,10 +1265,12 @@ impl QgetApp {
                 save = true;
             }
             if ui.button("Preset: oehsync fetch lyrics").clicked() {
-                self.settings.finish_command = "fetch-lyrics \"$QGET_LAST_DIR\"".into();
+                self.settings.finish_command = "fetch-lyrics \"$FETCHRQ_LAST_DIR\"".into();
                 save = true;
             }
-            ui.small("Env: QGET_LAST_FILE, QGET_LAST_DIR, QGET_LAST_HASH, QGET_QUEUE_COUNT");
+            ui.small(
+                "Env: FETCHRQ_LAST_FILE, FETCHRQ_LAST_DIR, FETCHRQ_LAST_HASH, FETCHRQ_QUEUE_COUNT",
+            );
         }
 
         ui.separator();
@@ -1317,7 +1322,7 @@ impl QgetApp {
     }
 }
 
-impl eframe::App for QgetApp {
+impl eframe::App for FetchrqApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_tray(ctx);
         self.tick(ctx);
@@ -1850,10 +1855,10 @@ mod ui_tests {
 
     #[test]
     fn scan_finds_matching_file() {
-        let dir = std::env::temp_dir().join(format!("qget-scan-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fetchrq-scan-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
-        let content = b"hello qget";
+        let content = b"hello fetchrq";
         std::fs::write(dir.join("sub/a.bin"), content).unwrap();
         std::fs::write(dir.join("b.bin"), b"other").unwrap();
         let h = crate::model::sha256_file(dir.join("sub/a.bin").to_str().unwrap()).unwrap();
@@ -1877,7 +1882,7 @@ mod ui_tests {
 
     #[test]
     fn scan_is_bounded() {
-        let dir = std::env::temp_dir().join(format!("qget-scan-cap-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fetchrq-scan-cap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for i in 0..21 {
