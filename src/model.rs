@@ -117,7 +117,7 @@ impl Default for Settings {
     fn default() -> Self {
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
         Self {
-            download_dir: format!("{home}/Downloads/isos"),
+            download_dir: format!("{home}/Downloads"),
             connections: 8,
             split: 8,
             speed_limit_kb: 0,
@@ -136,10 +136,23 @@ impl Default for Settings {
 
 pub fn load_settings() -> Settings {
     let path = config_dir().join("config.json");
-    fs::read_to_string(path)
+    let mut s: Settings = fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let home = std::env::var("HOME").unwrap_or_default();
+    s.download_dir = migrate_download_dir(&s.download_dir, &home);
+    s
+}
+
+/// Rewrite the old ISO-specific default (`$HOME/Downloads/isos`) to the XDG
+/// download folder. Any custom path is kept.
+pub fn migrate_download_dir(stored: &str, home: &str) -> String {
+    if stored == format!("{home}/Downloads/isos") {
+        format!("{home}/Downloads")
+    } else {
+        stored.to_string()
+    }
 }
 
 pub fn save_settings(s: &Settings) {
@@ -233,6 +246,15 @@ mod tests {
         assert_eq!(tail_lines(&path, 4, 10), vec!["d"]);
         let _ = std::fs::remove_file(&path);
         assert!(tail_lines(std::path::Path::new("/nonexistent/x"), 10, 10).is_empty());
+    }
+
+    #[test]
+    fn download_dir_migration() {
+        let home = "/home/u";
+        assert_eq!(migrate_download_dir("/home/u/Downloads/isos", home), "/home/u/Downloads");
+        assert_eq!(migrate_download_dir("/home/u/Downloads", home), "/home/u/Downloads");
+        assert_eq!(migrate_download_dir("/data/dl", home), "/data/dl");
+        assert_eq!(migrate_download_dir("/other/Downloads/isos", home), "/other/Downloads/isos");
     }
 
     #[test]
