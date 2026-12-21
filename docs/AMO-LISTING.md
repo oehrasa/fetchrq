@@ -6,7 +6,7 @@ Submit at <https://addons.mozilla.org/developers/> → *Submit a New Add-on* →
 ## Metadata
 
 - **Name:** fetchrq connector
-- **Extension ID:** `fetchrq@oehrasa.local`
+- **Extension ID:** `fetchrq-connector@oehrasa.github.io`
 - **Summary:** Hands large Firefox downloads to the local fetchrq download manager, with SHA-256 detection.
 - **License:** GPL-3.0-or-later
 - **Category:** Download Management
@@ -46,6 +46,6 @@ https://github.com/oehrasa/fetchrq (see "Firefox connector" in the README).
 - [ ] Public GitHub repo with README/install instructions
 - [ ] Icon rights confirmed (artwork owned/licensed by the author)
 - [ ] `web-ext lint`: 0 errors
-- [ ] Version bumped (0.3.1)
+- [x] Version bumped (0.3.4)
 - [ ] Screenshots of the popup/options (AMO listing)
 - [ ] Privacy: no data collection; native messaging is local

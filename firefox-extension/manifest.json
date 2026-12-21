@@ -1,11 +1,11 @@
 {
   "manifest_version": 3,
   "name": "fetchrq connector",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Send downloads to fetchrq and offer published SHA-256 checksums.",
   "browser_specific_settings": {
     "gecko": {
-      "id": "fetchrq@oehrasa.local",
+      "id": "fetchrq-connector@oehrasa.github.io",
       "strict_min_version": "140.0",
       "data_collection_permissions": {
         "required": [

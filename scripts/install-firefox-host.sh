@@ -1,6 +1,6 @@
 #!/bin/sh
 # Registers fetchrq as a Firefox native-messaging host for the fetchrq-connector
-# extension (extension id: fetchrq@oehrasa.local).
+# extension (extension id: fetchrq-connector@oehrasa.github.io).
 set -eu
 FETCHRQ_BIN="${FETCHRQ_BIN:-$(command -v fetchrq || echo "$HOME/Projects/fetchrq/target/release/fetchrq")}"
 WRAPPER="$HOME/.local/bin/fetchrq-nmhost"
@@ -20,7 +20,7 @@ cat > "$HOST_DIR/com.fetchrq.connector.json" <<EOF
   "description": "fetchrq download connector",
   "path": "$WRAPPER",
   "type": "stdio",
-  "allowed_extensions": ["fetchrq@oehrasa.local"]
+  "allowed_extensions": ["fetchrq-connector@oehrasa.github.io"]
 }
 EOF
 
