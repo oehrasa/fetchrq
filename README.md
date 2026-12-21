@@ -1,85 +1,124 @@
 # qget
 
-A small, native Linux download manager with a **reliable scheduler** and **reliable stop/remove controls**, built in Rust (egui) on top of [aria2](https://aria2.github.io/) via JSON-RPC.
+[![CI](https://github.com/oehrasa/qget/actions/workflows/ci.yml/badge.svg)](https://github.com/oehrasa/qget/actions/workflows/ci.yml)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 
-Made to replace Persepolis's flaky scheduled downloads: pausing and removing always act immediately, and every finished file can be verified against an expected SHA-256.
+**A small Linux download manager with a reliable scheduler and mandatory SHA-256
+verification**, built in Rust (egui) on top of [aria2](https://aria2.github.io/) via JSON-RPC.
+
+![qget screenshot](docs/screenshot.png)
+
+## Why
+
+Most download managers trust a partial transfer: interrupt and resume a
+multi-segment download and it may still call the file "complete" even when a
+segment is corrupt (right size, wrong bytes). qget was written after exactly
+that happened with several ISOs:
+
+- **Verification is not optional** - every download carries an expected
+  SHA-256 (given, discovered, or explicitly marked unverified), and
+  `complete` means the hash matched.
+- **Resume safety** - remote size/ETag/Last-Modified are captured and compared
+  before resuming; a changed remote file discards the partial data.
+- **Control always works** - start/pause/remove go through aria2's RPC; no
+  stuck "scheduled but unstoppable" queue.
 
 ## Features
 
-- Add many HTTP/HTTPS/FTP URLs at once, per-item destination folder
-- Live queue: state, progress, speed
-- Controls via aria2 RPC: **Start, Pause, Resume, Remove, Retry**
-- **Scheduler**: start at HH:MM, optional stop at HH:MM, optional daily repeat
-- Settings: connections, split, **speed limit**, **retry policy**
-- **SHA-256 verification** on completion, with `checksum-failed` badge and one-click retry
-- **Automatic checksum discovery** when you add a URL without a hash: GitHub Releases API digest, or standard `SHA256SUMS` / `<filename>.sha256` files next to the file
-- **Signed verification log**: every verified download is appended (ed25519-signed, hash-chained) to `~/.config/qget/verification.log.jsonl`; tampering breaks verification
-- **Quarantine**: a file that fails verification is kept in `~/.config/qget/quarantine/`, never silently deleted
-- **Clipboard monitor**: URL copied elsewhere is offered for adding
-- **Finish action** when the queue drains: notify (default), suspend, or shutdown (30 s cancellable countdown)
-- **Tray icon** (StatusNotifier): closing the window keeps qget running; menu has Show/Hide, Pause all, Resume all, Quit
-- Queue and settings persist in `~/.config/qget/`
+- Queue with live state, progress, speed, and a status bar summary
+- Start / Pause / Resume / Remove / Retry, individually or all at once
+- Scheduler: start/stop window (`HH:MM`, optional daily repeat), per item,
+  with a 24-hour window visualisation
+- Speed limit, connections, split, retry policy
+- SHA-256 verification on completion, one automatic retry from scratch, and
+  quarantine of files that fail
+- Automatic checksum discovery: GitHub Releases API digest, `SHA256SUMS`,
+  `<file>.sha256` (no HTML scraping)
+- Signed verification log (ed25519, hash-chained) of everything verified
+- Content dedupe: skip the download when the same size+SHA-256 is already local
+- Clipboard monitor, per-item notifications, finish actions (notify / suspend /
+  shutdown / custom command with `QGET_LAST_*` env vars)
+- Tray icon (StatusNotifier): close to tray, show/hide, pause/resume all, quit
+- Firefox connector extension: intercept downloads above a size threshold,
+  extension allowlist, unknown-size option, page checksum detection
+- CLI: `--add`, `--resolve`, `--selftest`, `--nmhost`
 
-## Requirements
-
-- `aria2` (the app starts and owns its own `aria2c` RPC instance on `127.0.0.1:6800`)
-- A desktop session (X11 or Wayland) for the GUI
-
-## Build & run
-
-```bash
-cargo build --release
-./target/release/qget
-```
-
-## Firefox connector (optional)
-
-`firefox-extension/` holds the **qget connector** extension (id `qget@oehrasa.local`):
-Firefox downloads above a configurable size are cancelled and handed to qget,
-which also tries to discover the published checksum.
+## Install (user)
 
 ```bash
-./scripts/install-firefox-host.sh     # registers the native-messaging host
+./scripts/install.sh          # builds, installs ~/.local/bin/qget + desktop entry
 ```
 
-Then load `firefox-extension/` in Firefox via `about:debugging` (temporary) or
-sign it unlisted on addons.mozilla.org.
-
-## Headless self-test
-
-Starts aria2, downloads a URL, waits for completion and optionally verifies a SHA-256:
+The Firefox connector is optional:
 
 ```bash
-./target/release/qget --selftest http://127.0.0.1:8000/test.bin [expected-sha256]
+./scripts/install-firefox-host.sh
+# then install the signed XPI from dist/ via about:addons → ⚙ → Install Add-on From File
 ```
 
-## Config
+## Usage
+
+```bash
+qget                              # GUI
+qget --add <url> [sha256]          # hand a download to the running instance
+qget --add <url> --no-launch       # …never start the GUI if it's not running
+qget --resolve <url>              # discover a published checksum
+qget --selftest <url> [sha256]     # headless engine test
+qget --help
+```
+
+## Configuration
 
 | Path | Contents |
-|---|---|
+| --- | --- |
 | `~/.config/qget/config.json` | settings |
 | `~/.config/qget/queue.json` | download queue |
 | `~/.config/qget/aria2.session` | aria2 resume session |
+| `~/.config/qget/verification.log.jsonl` | signed verification log |
+| `~/.config/qget/signing.key` | ed25519 key for the log (0600) |
 
-Startup timing can be inspected with `QGET_TIMING=1 qget` (prints eframe init,
-tray and aria2 RPC timings to stderr).
+`QGET_TIMING=1 qget` prints startup timings (eframe init, tray, aria2 RPC).
+
+## Architecture
+
+```
+src/
+├── main.rs      CLI modes (--add/--resolve/--selftest/--nmhost) and the GUI entry
+├── app.rs       egui app: queue UI, scheduler, polling, checksum results, hooks
+├── aria2.rs     aria2c child process + JSON-RPC client
+├── engine.rs    EngineControl/EngineStatus/DownloadEngine traits (+ MockEngine)
+├── services.rs  ChecksumSource/VerificationLog/Notifier traits and impls
+├── checksum.rs  checksum discovery (release APIs, sum files) - injectable fetcher
+├── ipc.rs       unix-socket API for the browser connector
+├── model.rs     QueueItem/Settings, persistence, helpers (window, tail, rotate)
+├── tray.rs      StatusNotifier tray icon (ksni)
+└── vlog.rs      signed, hash-chained verification log
+firefox-extension/  WebExtension connector + Node tests
+```
+
+The UI depends on traits, not on aria2 directly, so the engine can be replaced
+and services can be mocked in tests.
+
+## Development
+
+```bash
+cargo build --release
+cargo fmt && cargo clippy -- -D warnings && cargo test
+cd firefox-extension && node --test test/checksum-utils.test.js
+# opt-in live checksum tests (network):
+cargo test -- --ignored
+```
+
+See [BENCHMARK.md](BENCHMARK.md) for speed/memory comparisons (all engines
+saturate a throttled link; differences in earlier internet tests were link variance).
 
 ## Known limitations
 
-- No torrents/magnets (HTTP/FTP only)
+- HTTP/HTTPS/FTP only (no torrents)
 - The scheduler runs only while qget is open
-- aria2 engine options (connections, split) apply to new downloads
-
-## Performance
-
-See [BENCHMARK.md](BENCHMARK.md) for engine, real-network and GUI-memory comparisons.
-
-## Roadmap
-
-- Per-item speed limits / proxy
-- Export/import queue
-- Torrent support
+- Engine settings (connections, split) apply to new downloads unless the engine is restarted
+- Firefox connector needs a signed XPI for a permanent install
 
 ## License
 
-TBD.
+GPL-3.0-or-later. See [LICENSE](LICENSE).

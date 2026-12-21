@@ -109,6 +109,10 @@ pub struct QgetApp {
     window_visible: bool,
     quit_requested: bool,
     tab: Tab,
+    show_settings: bool,
+    show_shortcuts: bool,
+    sort_col: usize,
+    sort_asc: bool,
     /// Ctrl+N pressed: focus the URL field on the next frame.
     focus_add: bool,
     /// Item id awaiting a removal confirmation.
@@ -204,6 +208,10 @@ impl QgetApp {
             window_visible: true,
             quit_requested: false,
             tab: initial_tab,
+            show_settings: false,
+            show_shortcuts: false,
+            sort_col: usize::MAX,
+            sort_asc: true,
             focus_add: false,
             confirm_remove: None,
             total_speed: 0.0,
@@ -1122,26 +1130,21 @@ impl QgetApp {
         let mut changed = false;
         {
             let it = &mut self.queue[i];
-            ui.label("Start (HH:MM)");
-            let mut s = it.start_at.clone().unwrap_or_default();
-            if ui
-                .add(egui::TextEdit::singleline(&mut s).hint_text("HH:MM"))
-                .changed()
-            {
-                it.start_at = if s.trim().is_empty() { None } else { Some(s) };
-                changed = true;
-            }
-            ui.label("Stop (HH:MM)");
-            let mut e = it.stop_at.clone().unwrap_or_default();
-            if ui
-                .add(egui::TextEdit::singleline(&mut e).hint_text("HH:MM"))
-                .changed()
-            {
-                it.stop_at = if e.trim().is_empty() { None } else { Some(e) };
-                changed = true;
-            }
+            changed |= time_field(ui, "Start at", &mut it.start_at);
+            changed |= time_field(ui, "Stop at", &mut it.stop_at);
+            window_strip(ui, it.start_at.as_deref(), it.stop_at.as_deref());
             if ui.checkbox(&mut it.daily, "Repeat daily").changed() {
                 changed = true;
+            }
+            if let (Some(a), Some(b)) = (
+                it.start_at.as_deref().and_then(parse_hhmm),
+                it.stop_at.as_deref().and_then(parse_hhmm),
+            ) && a == b
+            {
+                ui.colored_label(
+                    Color32::YELLOW,
+                    "Start and stop are equal: the window is empty.",
+                );
             }
         }
         if changed {
@@ -1153,7 +1156,37 @@ impl QgetApp {
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
         let mut save = false;
-        ui.label("Engine");
+
+        ui.heading("Location");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.settings.download_dir)
+                    .desired_width(280.0)
+                    .hint_text("download folder"),
+            )
+            .changed()
+            .then(|| save = true);
+            if ui.button("Browse…").clicked()
+                && let Ok(out) = std::process::Command::new("zenity")
+                    .args(["--file-selection", "--directory", "--title=Download folder"])
+                    .output()
+                && out.status.success()
+            {
+                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !p.is_empty() {
+                    self.settings.download_dir = p;
+                    save = true;
+                }
+            }
+            if ui.button("Open").clicked() {
+                let _ = std::process::Command::new("xdg-open")
+                    .arg(&self.settings.download_dir)
+                    .spawn();
+            }
+        });
+
+        ui.separator();
+        ui.heading("Engine");
         egui::Grid::new("engine_settings")
             .num_columns(2)
             .show(ui, |ui| {
@@ -1170,8 +1203,7 @@ impl QgetApp {
                     save = true;
                 }
                 ui.end_row();
-                ui.label("Connections")
-                    .on_hover_text("Applies to new downloads");
+                ui.label("Connections");
                 if ui
                     .add(egui::DragValue::new(&mut self.settings.connections).range(1..=32))
                     .changed()
@@ -1204,8 +1236,13 @@ impl QgetApp {
                 }
                 ui.end_row();
             });
+        ui.small("Connections, split, retries and speed limit apply to new downloads unless the engine is restarted.");
+        if ui.button("Restart engine to apply").clicked() {
+            self.restart_engine();
+        }
+
         ui.separator();
-        ui.label("Finish action when the queue drains");
+        ui.heading("When the queue finishes");
         for a in ["notify", "suspend", "shutdown", "command"] {
             if ui
                 .radio_value(&mut self.settings.finish_action, a.to_string(), a)
@@ -1228,8 +1265,11 @@ impl QgetApp {
                 self.settings.finish_command = "fetch-lyrics \"$QGET_LAST_DIR\"".into();
                 save = true;
             }
-            ui.label("Env: QGET_LAST_FILE, QGET_LAST_DIR, QGET_LAST_HASH, QGET_QUEUE_COUNT");
+            ui.small("Env: QGET_LAST_FILE, QGET_LAST_DIR, QGET_LAST_HASH, QGET_QUEUE_COUNT");
         }
+
+        ui.separator();
+        ui.heading("Behaviour");
         if ui
             .checkbox(&mut self.settings.clipboard, "Clipboard monitor")
             .changed()
@@ -1254,13 +1294,10 @@ impl QgetApp {
         {
             save = true;
         }
+
         ui.separator();
-        ui.label(format!("Download folder: {}", self.settings.download_dir));
-        ui.separator();
+        ui.heading("Integrity");
         ui.horizontal(|ui| {
-            if ui.button("Restart engine").clicked() {
-                self.restart_engine();
-            }
             if ui.button("Verify verification log").clicked() {
                 match self.vlog.verify() {
                     Ok(n) => self.say(format!("Verification log OK ({n} entries)")),
@@ -1273,6 +1310,7 @@ impl QgetApp {
                 self.say(format!("Log signing key: {k}"));
             }
         });
+
         if save {
             save_settings(&self.settings);
         }
@@ -1358,10 +1396,11 @@ impl eframe::App for QgetApp {
         // ---- toolbar
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(3.0);
+            // Row 1: add a download
             ui.horizontal_wrapped(|ui| {
                 let url_edit = ui.add(
                     egui::TextEdit::singleline(&mut self.new_url)
-                        .desired_width(280.0)
+                        .desired_width(320.0)
                         .hint_text("https://… (multiple lines allowed)"),
                 );
                 if self.focus_add {
@@ -1370,40 +1409,57 @@ impl eframe::App for QgetApp {
                 }
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_hash)
-                        .desired_width(130.0)
+                        .desired_width(140.0)
                         .hint_text("SHA-256 (optional)"),
-                );
-                if ui.button("➕ Add").clicked() {
+                )
+                .on_hover_text("Expected checksum: the download only completes if it matches");
+                if ui
+                    .button("➕ Add")
+                    .on_hover_text("Add to the queue (Ctrl+N focuses this field)")
+                    .clicked()
+                {
                     self.add_urls();
                 }
-                ui.separator();
-                if ui.button("▶ Start").clicked()
-                    && let Some(i) = self.selected
-                {
-                    self.start_item(i);
-                }
-                if ui.button("⏸ Pause").clicked()
-                    && let Some(i) = self.selected
-                {
-                    self.pause_item(i);
-                }
-                if ui.button("⏹ Remove").clicked()
-                    && let Some(i) = self.selected
-                    && let Some(q) = self.queue.get(i)
-                {
-                    self.confirm_remove = Some(q.id);
-                }
-                if ui.button("↻ Retry").clicked()
-                    && let Some(i) = self.selected
-                {
-                    self.retry_item(i);
-                }
-                ui.menu_button("Open ▾", |ui| {
-                    let path = self
-                        .selected
-                        .and_then(|i| self.queue.get(i))
-                        .and_then(|q| q.file_path.clone());
-                    open_actions(ui, path.as_deref());
+                ui.menu_button("📁 Folder", |ui| {
+                    ui.label(&self.settings.download_dir);
+                    if ui.button("Open in file manager").clicked() {
+                        let _ = std::process::Command::new("xdg-open")
+                            .arg(&self.settings.download_dir)
+                            .spawn();
+                    }
+                });
+            });
+            // Row 2: act on the selection + queue actions
+            ui.horizontal_wrapped(|ui| {
+                let sel = self.selected;
+                ui.add_enabled_ui(sel.is_some(), |ui| {
+                    if ui.button("▶ Start").on_hover_text("Space").clicked()
+                        && let Some(i) = sel
+                    {
+                        self.start_item(i);
+                    }
+                    if ui.button("⏸ Pause").clicked()
+                        && let Some(i) = sel
+                    {
+                        self.pause_item(i);
+                    }
+                    if ui.button("⏹ Remove").on_hover_text("Delete").clicked()
+                        && let Some(i) = sel
+                        && let Some(q) = self.queue.get(i)
+                    {
+                        self.confirm_remove = Some(q.id);
+                    }
+                    if ui.button("↻ Retry").clicked()
+                        && let Some(i) = sel
+                    {
+                        self.retry_item(i);
+                    }
+                    ui.menu_button("Open ▾", |ui| {
+                        let path = sel
+                            .and_then(|i| self.queue.get(i))
+                            .and_then(|q| q.file_path.clone());
+                        open_actions(ui, path.as_deref());
+                    });
                 });
                 ui.separator();
                 if ui.button("⏵⏵ Start all").clicked() {
@@ -1430,6 +1486,21 @@ impl eframe::App for QgetApp {
                     }
                     self.dirty = true;
                 }
+                ui.separator();
+                ui.label("Filter:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.filter)
+                        .desired_width(170.0)
+                        .hint_text("name, URL or state"),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("⚙ Settings").clicked() {
+                        self.show_settings = true;
+                    }
+                    if ui.button("⌨").on_hover_text("Keyboard shortcuts").clicked() {
+                        self.show_shortcuts = !self.show_shortcuts;
+                    }
+                });
             });
             ui.add_space(3.0);
         });
@@ -1485,7 +1556,6 @@ impl eframe::App for QgetApp {
                         (Tab::Details, "Details"),
                         (Tab::Log, "Log"),
                         (Tab::Schedule, "Schedule"),
-                        (Tab::Settings, "Settings"),
                     ] {
                         if ui.selectable_label(self.tab == t, label).clicked() {
                             self.tab = t;
@@ -1516,14 +1586,6 @@ impl eframe::App for QgetApp {
                 });
                 return;
             }
-            ui.horizontal(|ui| {
-                ui.label("Filter:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.filter)
-                        .desired_width(240.0)
-                        .hint_text("name, URL or state"),
-                );
-            });
             egui::ScrollArea::vertical()
                 .max_height(320.0)
                 .show(ui, |ui| {
@@ -1532,13 +1594,62 @@ impl eframe::App for QgetApp {
                         .striped(true)
                         .min_col_width(60.0)
                         .show(ui, |ui| {
-                            ui.strong("File");
-                            ui.strong("State");
+                            let arrow = |active: bool, asc: bool| {
+                                if !active {
+                                    ""
+                                } else if asc {
+                                    " ▲"
+                                } else {
+                                    " ▼"
+                                }
+                            };
+                            if ui
+                                .selectable_label(
+                                    self.sort_col == 0,
+                                    format!("File{}", arrow(self.sort_col == 0, self.sort_asc)),
+                                )
+                                .clicked()
+                            {
+                                if self.sort_col == 0 {
+                                    self.sort_asc = !self.sort_asc;
+                                } else {
+                                    self.sort_col = 0;
+                                    self.sort_asc = true;
+                                }
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.sort_col == 1,
+                                    format!("State{}", arrow(self.sort_col == 1, self.sort_asc)),
+                                )
+                                .clicked()
+                            {
+                                if self.sort_col == 1 {
+                                    self.sort_asc = !self.sort_asc;
+                                } else {
+                                    self.sort_col = 1;
+                                    self.sort_asc = true;
+                                }
+                            }
                             ui.strong("Progress");
                             ui.strong("Speed");
                             ui.strong("Checksum");
                             ui.end_row();
-                            for i in 0..self.queue.len() {
+                            let mut order: Vec<usize> = (0..self.queue.len()).collect();
+                            if self.sort_col < 2 {
+                                order.sort_by_key(|&i| match self.sort_col {
+                                    0 => self.queue[i]
+                                        .file_path
+                                        .clone()
+                                        .unwrap_or_else(|| self.queue[i].url.clone())
+                                        .to_lowercase(),
+                                    _ => self.queue[i].state.clone(),
+                                });
+                                if !self.sort_asc {
+                                    order.reverse();
+                                }
+                            }
+                            for i in order {
                                 let (name, state, progress, speed, cs, path, url) = {
                                     let it = &self.queue[i];
                                     let name = it
@@ -1605,7 +1716,10 @@ impl eframe::App for QgetApp {
                                     "downloading" => Color32::LIGHT_BLUE,
                                     _ => Color32::GRAY,
                                 };
-                                ui.colored_label(state_color, &state);
+                                ui.colored_label(
+                                    state_color,
+                                    format!("{} {}", state_icon(&state), state),
+                                );
                                 ui.add(
                                     egui::ProgressBar::new(progress)
                                         .text(format!("{:.0}%", progress * 100.0))
@@ -1618,6 +1732,42 @@ impl eframe::App for QgetApp {
                         });
                 });
         });
+
+        // ---- shortcut cheat-sheet
+        if self.show_shortcuts {
+            let mut open = true;
+            egui::Window::new("Keyboard shortcuts")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .show(&ctx, |ui| {
+                    egui::Grid::new("shortcuts").num_columns(2).show(ui, |ui| {
+                        for (k, d) in [
+                            ("Ctrl+N", "Focus the URL field"),
+                            ("Ctrl+L", "Open the Log tab"),
+                            ("Space", "Start / pause the selected download"),
+                            ("Delete", "Remove the selected download (asks first)"),
+                        ] {
+                            ui.monospace(k);
+                            ui.label(d);
+                            ui.end_row();
+                        }
+                    });
+                });
+            self.show_shortcuts = open;
+        }
+
+        // ---- settings dialog
+        if self.show_settings {
+            let mut open = true;
+            egui::Window::new("Settings")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(440.0)
+                .show(&ctx, |ui| self.settings_ui(ui));
+            self.show_settings = open;
+        }
 
         // ---- removal confirmation
         if let Some(id) = self.confirm_remove {
@@ -1801,4 +1951,90 @@ fn scan_for_existing(dir: &str, size: u64, hash: &str, index: &ScanIndex) -> Opt
         }
     }
     None
+}
+
+/// Small icon for a download state (the state strings are persisted as-is).
+fn state_icon(state: &str) -> &'static str {
+    match state {
+        "downloading" => "⬇",
+        "complete" => "✔",
+        "checksum-failed" => "✖",
+        "error" => "⚠",
+        "paused" => "⏸",
+        "scheduled" => "🕒",
+        "verifying" => "🔎",
+        "checking" => "…",
+        _ => "•",
+    }
+}
+
+/// Hour/minute picker with an enable checkbox for an "HH:MM" field.
+fn time_field(ui: &mut egui::Ui, label: &str, value: &mut Option<String>) -> bool {
+    use chrono::Timelike;
+    let mut changed = false;
+    let mut enabled = value.is_some();
+    let (mut h, mut m) = value
+        .as_deref()
+        .and_then(parse_hhmm)
+        .map(|t| (t.hour(), t.minute()))
+        .unwrap_or((2, 0));
+    ui.horizontal(|ui| {
+        if ui.checkbox(&mut enabled, label).changed() {
+            changed = true;
+        }
+        ui.add_enabled_ui(enabled, |ui| {
+            if ui
+                .add(egui::DragValue::new(&mut h).range(0..=23).suffix(" h"))
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .add(egui::DragValue::new(&mut m).range(0..=59).suffix(" min"))
+                .changed()
+            {
+                changed = true;
+            }
+            ui.label(format!("{h:02}:{m:02}"));
+        });
+    });
+    if changed {
+        *value = if enabled {
+            Some(format!("{h:02}:{m:02}"))
+        } else {
+            None
+        };
+    }
+    changed
+}
+
+/// 24-hour bar with the scheduled window highlighted.
+fn window_strip(ui: &mut egui::Ui, start: Option<&str>, stop: Option<&str>) {
+    use chrono::Timelike;
+    let (resp, painter) = ui.allocate_painter(
+        egui::vec2(ui.available_width().min(320.0), 16.0),
+        egui::Sense::hover(),
+    );
+    let rect = resp.rect;
+    painter.rect_filled(rect, 3.0, Color32::from_gray(45));
+    let (Some(s), Some(e)) = (start.and_then(parse_hhmm), stop.and_then(parse_hhmm)) else {
+        return;
+    };
+    let frac = |t: chrono::NaiveTime| t.num_seconds_from_midnight() as f32 / 86400.0;
+    let (a, b) = (frac(s), frac(e));
+    let x = |f: f32| rect.left() + f * rect.width();
+    let col = Color32::from_rgb(42, 161, 152);
+    let band = |x0: f32, x1: f32| {
+        painter.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(x0, rect.top()), egui::pos2(x1, rect.bottom())),
+            3.0,
+            col,
+        )
+    };
+    if a <= b {
+        band(x(a), x(b));
+    } else {
+        band(x(a), rect.right());
+        band(rect.left(), x(b));
+    }
 }

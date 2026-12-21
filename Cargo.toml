@@ -2,6 +2,13 @@
 name = "qget"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+description = "Download manager with a reliable scheduler and mandatory SHA-256 verification"
+license = "GPL-3.0-or-later"
+readme = "README.md"
+keywords = ["download-manager", "aria2", "scheduler", "checksum", "egui"]
+categories = ["command-line-utilities", "gui"]
+
 
 [dependencies]
 anyhow = "1.0.105"
