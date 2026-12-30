@@ -56,6 +56,21 @@ The Firefox connector is optional:
 # then install the signed XPI from dist/ via about:addons → ⚙ → Install Add-on From File
 ```
 
+### Autostart with systemd (optional)
+
+A user unit is included at `packaging/fetchrq.service` (`PartOf=graphical-session.target`,
+so it starts with the graphical session). Install it with:
+
+```bash
+WITH_SYSTEMD=1 ./scripts/install.sh
+# or manually:
+cp packaging/fetchrq.service ~/.config/systemd/user/fetchrq.service
+systemctl --user daemon-reload
+systemctl --user enable --now fetchrq.service
+```
+
+`systemctl --user status fetchrq` / `journalctl --user -u fetchrq` show its state and logs.
+
 ## Usage
 
 ```bash
@@ -93,6 +108,8 @@ src/
 ├── model.rs     QueueItem/Settings, persistence, helpers (window, tail, rotate)
 ├── tray.rs      StatusNotifier tray icon (ksni)
 └── vlog.rs      signed, hash-chained verification log
+├── precheck.rs  off-UI-thread HEAD validation + content-addressed dedupe
+├── perf.rs      ignored perf benches + a linear-time regression guard
 firefox-extension/  WebExtension connector + Node tests
 ```
 
@@ -108,6 +125,26 @@ cd firefox-extension && node --test test/checksum-utils.test.js
 # opt-in live checksum tests (network):
 cargo test -- --ignored
 ```
+
+## Platform support
+
+fetchrq targets **Linux desktop** today. The following are Linux-only and would
+need a platform layer to run elsewhere:
+
+| Area | Linux-only code |
+| --- | --- |
+| Tray icon | StatusNotifier via `ksni` |
+| Install / autostart | `fetchrq.desktop`, systemd user unit, `xdotool`/`zenity` dialogs |
+| Open file / folder | `xdg-open` |
+| Finish actions | `systemctl suspend` / `systemctl poweroff` |
+| IPC | Unix-domain socket (`UnixStream`), `XDG_RUNTIME_DIR` |
+| Signing key | `/dev/urandom` |
+| Config dir | `~/.config/fetchrq` |
+
+macOS and Windows are not supported and untested; a portable build would need
+per-platform equivalents for the rows above (e.g. a tray abstraction, a native
+file-picker, `open`/`start`, and a named-pipe or TCP IPC for the connector).
+The extension itself is Firefox-only (no Chrome/Chromium manifest).
 
 ## Known limitations
 
