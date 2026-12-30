@@ -1,8 +1,8 @@
 use crate::aria2::Aria2;
 use crate::engine::DownloadEngine;
 use crate::model::{
-    QueueItem, Settings, State, in_window, load_queue, load_settings, parse_hhmm, save_queue,
-    save_settings, sha256_file,
+    DownloadError, QueueItem, Settings, State, in_window, load_queue, load_settings, parse_hhmm,
+    save_queue, save_settings, sha256_file,
 };
 use crate::precheck::{PrecheckOutcome, ScanIndex, run_precheck};
 use crate::services::{ChecksumSource, Notifier, VerificationLog};
@@ -436,9 +436,17 @@ impl FetchrqApp {
         match r {
             Ok(()) => {
                 self.queue[idx].state = State::Downloading;
+                self.queue[idx].error = None;
                 self.dirty = true;
             }
-            Err(e) => self.say(format!("Start failed: {e:#}")),
+            Err(e) => {
+                self.queue[idx].state = State::Error;
+                self.queue[idx].error = Some(DownloadError::Other {
+                    message: format!("start failed: {e:#}"),
+                });
+                self.dirty = true;
+                self.say(format!("Start failed: {e:#}"));
+            }
         }
     }
 
@@ -491,6 +499,7 @@ impl FetchrqApp {
         self.queue[idx].gid = None;
         self.queue[idx].retry_count += 1;
         self.queue[idx].state = State::Waiting;
+        self.queue[idx].error = None;
         self.start_item(idx);
     }
 
@@ -503,6 +512,10 @@ impl FetchrqApp {
                 let mut rows: Vec<(String, String)> = vec![
                     ("URL".into(), it.url.clone()),
                     ("State".into(), it.state.to_string()),
+                    (
+                        "Error".into(),
+                        it.error.as_ref().map(|e| e.to_string()).unwrap_or_default(),
+                    ),
                     ("GID".into(), it.gid.clone().unwrap_or_default()),
                     ("File".into(), it.file_path.clone().unwrap_or_default()),
                     (
@@ -737,6 +750,11 @@ impl FetchrqApp {
                         }
                         "error" => {
                             let code = st.error_code.as_deref().unwrap_or("");
+                            let detail = st
+                                .error_message
+                                .clone()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| format!("aria2 error {code}"));
                             if code == "32" {
                                 // aria2's own checksum check failed: same handling
                                 // as our verifier (quarantine + one retry).
@@ -752,9 +770,12 @@ impl FetchrqApp {
                                     });
                                 } else {
                                     self.queue[i].state = State::ChecksumFailed;
+                                    self.queue[i].error = Some(DownloadError::ChecksumMismatch);
                                 }
                             } else {
                                 self.queue[i].state = State::Error;
+                                self.queue[i].error =
+                                    Some(DownloadError::Engine { message: detail });
                             }
                         }
                         "" => {
@@ -793,6 +814,7 @@ impl FetchrqApp {
             match hash {
                 Some(h) => {
                     self.queue[pos].state = State::Complete;
+                    self.queue[pos].error = None;
                     self.queue[pos].verified_hash = Some(h.clone());
                     let it = &self.queue[pos];
                     let path = it.file_path.clone().unwrap_or_default();
@@ -810,7 +832,10 @@ impl FetchrqApp {
                     self.say("Checksum failed - retrying once from scratch");
                     self.retry_item(pos);
                 }
-                None => self.queue[pos].state = State::ChecksumFailed,
+                None => {
+                    self.queue[pos].state = State::ChecksumFailed;
+                    self.queue[pos].error = Some(DownloadError::ChecksumMismatch);
+                }
             }
             self.dirty = true;
         }
@@ -916,6 +941,7 @@ impl FetchrqApp {
                 }
                 it.gid = None;
                 it.state = State::Error;
+                it.error = Some(DownloadError::RemoteChanged);
                 if let Some((size, etag, lm)) = outcome.meta {
                     it.remote_size = size;
                     it.etag = etag;

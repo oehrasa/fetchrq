@@ -88,6 +88,30 @@ impl std::fmt::Display for State {
     }
 }
 
+/// Why a download failed, so the UI can show a real, persisted reason instead
+/// of a bare `error`/`checksum-failed` state.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum DownloadError {
+    ChecksumMismatch,
+    RemoteChanged,
+    Engine { message: String },
+    Other { message: String },
+}
+
+impl std::fmt::Display for DownloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DownloadError::ChecksumMismatch => f.write_str("checksum mismatch"),
+            DownloadError::RemoteChanged => {
+                f.write_str("remote file changed since the download started")
+            }
+            DownloadError::Engine { message } => write!(f, "engine error: {message}"),
+            DownloadError::Other { message } => f.write_str(message),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct QueueItem {
     pub id: u64,
@@ -99,6 +123,9 @@ pub struct QueueItem {
     pub gid: Option<String>,
     #[serde(default)]
     pub state: State,
+    /// Reason for the last failure, if any (cleared on a fresh attempt).
+    #[serde(default)]
+    pub error: Option<DownloadError>,
     #[serde(default)]
     pub start_at: Option<String>, // "HH:MM"
     #[serde(default)]
@@ -141,6 +168,7 @@ impl QueueItem {
             checksum,
             gid: None,
             state: State::Waiting,
+            error: None,
             start_at: None,
             stop_at: None,
             daily: false,
@@ -398,6 +426,24 @@ mod tests {
         assert_eq!(back[0].url, "https://x/f.iso");
         assert_eq!(back[0].state, State::Complete);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_serde_roundtrip() {
+        for e in [
+            DownloadError::ChecksumMismatch,
+            DownloadError::RemoteChanged,
+            DownloadError::Engine {
+                message: "network down".into(),
+            },
+            DownloadError::Other {
+                message: "start failed: x".into(),
+            },
+        ] {
+            let j = serde_json::to_string(&e).unwrap();
+            let back: DownloadError = serde_json::from_str(&j).unwrap();
+            assert_eq!(back, e);
+        }
     }
 
     #[test]
