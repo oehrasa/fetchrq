@@ -1,3 +1,4 @@
+use crate::engine::DownloadStatus;
 use crate::model::Settings;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -155,8 +156,9 @@ impl Aria2 {
         Ok(r.as_str().unwrap_or_default().to_string())
     }
 
-    pub fn tell_status(&self, gid: &str) -> Result<Value> {
-        self.call("aria2.tellStatus", json!([gid]))
+    pub fn tell_status(&self, gid: &str) -> Result<DownloadStatus> {
+        let v = self.call("aria2.tellStatus", json!([gid]))?;
+        Ok(parse_status(&v))
     }
     pub fn pause(&self, gid: &str) -> Result<()> {
         self.call("aria2.pause", json!([gid]))?;
@@ -221,10 +223,10 @@ impl crate::engine::EngineControl for Aria2 {
 }
 
 impl crate::engine::EngineStatus for Aria2 {
-    fn tell_status(&self, gid: &str) -> Result<Value> {
+    fn tell_status(&self, gid: &str) -> Result<DownloadStatus> {
         Aria2::tell_status(self, gid)
     }
-    fn tell_status_many(&self, gids: &[String]) -> Result<Vec<Value>> {
+    fn tell_status_many(&self, gids: &[String]) -> Result<Vec<DownloadStatus>> {
         if gids.is_empty() {
             return Ok(Vec::new());
         }
@@ -242,14 +244,56 @@ impl crate::engine::EngineStatus for Aria2 {
             .map(|a| {
                 a.iter()
                     .map(|v| {
+                        // multicall wraps each result as `[value]`, or returns a
+                        // plain error object for an unknown gid.
                         if v.is_array() {
-                            v.get(0).cloned().unwrap_or(Value::Null)
+                            parse_status(v.get(0).unwrap_or(&Value::Null))
                         } else {
-                            v.clone()
+                            DownloadStatus::default()
                         }
                     })
                     .collect()
             })
             .unwrap_or_default())
+    }
+}
+
+/// Convert an aria2 tellStatus JSON object into the typed status the UI uses.
+fn parse_status(v: &Value) -> DownloadStatus {
+    fn text(v: &Value, key: &str) -> String {
+        v.get(key)
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string()
+    }
+    fn num(v: &Value, key: &str) -> u64 {
+        v.get(key)
+            .and_then(|x| x.as_str())
+            .and_then(|x| x.parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+    let opt = |key: &str| {
+        v.get(key)
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+    };
+    DownloadStatus {
+        status: text(v, "status"),
+        connections: v
+            .get("connections")
+            .and_then(|x| x.as_str())
+            .and_then(|x| x.parse::<u64>().ok()),
+        download_speed: num(v, "downloadSpeed"),
+        completed_length: num(v, "completedLength"),
+        total_length: num(v, "totalLength"),
+        error_code: opt("errorCode"),
+        error_message: opt("errorMessage"),
+        file_path: v
+            .get("files")
+            .and_then(|f| f.get(0))
+            .and_then(|f| f.get("path"))
+            .and_then(|p| p.as_str())
+            .map(|p| p.to_string()),
     }
 }

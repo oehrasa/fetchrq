@@ -2,7 +2,7 @@
 name = "fetchrq"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "Download manager with a reliable scheduler and mandatory SHA-256 verification"
 license = "GPL-3.0-or-later"
 readme = "README.md"

@@ -13,27 +13,36 @@ function getPort() {
   return port;
 }
 
+// Requests share one native port and the host replies in-order without an id,
+// so we serialize them: at most one message is ever outstanding, which stops a
+// reply to one call from resolving another (e.g. a head racing an add).
+let chain = Promise.resolve();
+
 function call(msg, timeoutMs = 10000) {
-  return new Promise((resolve, reject) => {
-    let p;
-    try {
-      p = getPort();
-    } catch (e) {
-      reject(e);
-      return;
-    }
-    const timer = setTimeout(() => {
-      p.onMessage.removeListener(onMsg);
-      reject(new Error("timeout talking to fetchrq"));
-    }, timeoutMs);
-    function onMsg(m) {
-      clearTimeout(timer);
-      p.onMessage.removeListener(onMsg);
-      resolve(m);
-    }
-    p.onMessage.addListener(onMsg);
-    p.postMessage(msg);
-  });
+  const run = () =>
+    new Promise((resolve, reject) => {
+      let p;
+      try {
+        p = getPort();
+      } catch (e) {
+        reject(e);
+        return;
+      }
+      const timer = setTimeout(() => {
+        p.onMessage.removeListener(onMsg);
+        reject(new Error("timeout talking to fetchrq"));
+      }, timeoutMs);
+      function onMsg(m) {
+        clearTimeout(timer);
+        p.onMessage.removeListener(onMsg);
+        resolve(m);
+      }
+      p.onMessage.addListener(onMsg);
+      p.postMessage(msg);
+    });
+  const result = chain.then(run, run);
+  chain = result.catch(() => {});
+  return result;
 }
 
 browser.downloads.onCreated.addListener(async (item) => {  try {

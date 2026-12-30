@@ -72,12 +72,27 @@ pub fn log_path(dir: &Path) -> PathBuf {
     dir.join("verification.log.jsonl")
 }
 
-fn read_entries(dir: &Path) -> Result<Vec<LogEntry>, String> {
-    let path = log_path(dir);
+fn rotated_log_path(dir: &Path) -> PathBuf {
+    dir.join("verification.log.jsonl.1")
+}
+
+/// Rotate the active log to `.1` once it gets large, but only once: keeping a
+/// single rotated segment lets `verify_log` walk one unbroken chain across both
+/// files, and still bounds total growth to about twice this size.
+const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
+
+fn rotate_log_once(dir: &Path) {
+    if rotated_log_path(dir).exists() {
+        return;
+    }
+    crate::model::rotate_if_big(&log_path(dir), MAX_LOG_BYTES);
+}
+
+fn read_entries_at(path: &Path) -> Result<Vec<LogEntry>, String> {
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for (n, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
@@ -91,6 +106,10 @@ fn read_entries(dir: &Path) -> Result<Vec<LogEntry>, String> {
     Ok(out)
 }
 
+fn read_entries(dir: &Path) -> Result<Vec<LogEntry>, String> {
+    read_entries_at(&log_path(dir))
+}
+
 pub fn append_verified(
     dir: &Path,
     url: &str,
@@ -98,11 +117,18 @@ pub fn append_verified(
     size: u64,
     sha256: &str,
 ) -> Result<(), String> {
+    rotate_log_once(dir);
     let key = load_or_create_key(dir)?;
-    let prev = read_entries(dir)?
-        .last()
-        .map(chain_hash)
-        .unwrap_or_else(|| "0".repeat(64));
+    // Continue the chain from the active log, or - right after a rotation - from
+    // the last entry of the rotated segment.
+    let prev = match read_entries(dir)?.last() {
+        Some(last) => chain_hash(last),
+        None => read_entries_at(&rotated_log_path(dir))
+            .ok()
+            .and_then(|e| e.last().cloned())
+            .map(|e| chain_hash(&e))
+            .unwrap_or_else(|| "0".repeat(64)),
+    };
     let mut e = LogEntry {
         ts: chrono::Local::now().to_rfc3339(),
         url: url.to_string(),
@@ -130,7 +156,9 @@ pub fn append_verified(
 pub fn verify_log(dir: &Path) -> Result<usize, String> {
     let key = load_or_create_key(dir)?;
     let vk = VerifyingKey::from(&key);
-    let entries = read_entries(dir)?;
+    // Verify the whole chain: rotated segment first, then the active log.
+    let mut entries = read_entries_at(&rotated_log_path(dir))?;
+    entries.extend(read_entries(dir)?);
     let mut expected_prev = "0".repeat(64);
     for (n, e) in entries.iter().enumerate() {
         if e.prev != expected_prev {
@@ -178,6 +206,20 @@ mod tests {
         fs::write(&p, text).unwrap();
         assert!(verify_log(&d).is_err());
 
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rotation_keeps_chain_verifiable() {
+        let d = std::env::temp_dir().join(format!("fetchrq-vlog-rot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        append_verified(&d, "https://x/a.iso", "/tmp/a.iso", 10, &"a".repeat(64)).unwrap();
+        // Simulate a rotation: active log becomes the rotated segment.
+        fs::rename(log_path(&d), rotated_log_path(&d)).unwrap();
+        // The next append must continue the chain from the rotated segment.
+        append_verified(&d, "https://x/b.iso", "/tmp/b.iso", 20, &"b".repeat(64)).unwrap();
+        assert_eq!(verify_log(&d).unwrap(), 2);
         let _ = fs::remove_dir_all(&d);
     }
 }

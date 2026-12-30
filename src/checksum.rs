@@ -5,7 +5,9 @@
 //!    `<filename>.sha256`, ...), matched by filename.
 //!
 //! Deliberately no HTML scraping: if neither source yields a hash, fetchrq says
-//! so (the item stays unverified) instead of guessing.
+//! so (the item stays unverified) instead of guessing. (The Firefox connector
+//! may heuristically scrape a page, but only with explicit user permission, and
+//! passes the result in; this module itself stays strict.)
 
 fn normalize_hex(h: &str) -> Option<String> {
     let h = h.trim().trim_start_matches("sha256:").to_lowercase();
@@ -81,11 +83,10 @@ impl TextFetcher for HttpFetcher {
 fn fetch_text(url: &str) -> Option<String> {
     let agent = ureq::Agent::new_with_defaults();
     let resp = agent.get(url).call().ok()?;
-    let body = resp.into_body().read_to_string().ok()?;
-    if body.len() > 4_000_000 {
-        return None;
-    }
-    Some(body)
+    // Bound the read instead of pulling an unbounded body into memory first.
+    let mut body = resp.into_body();
+    let text = body.with_config().limit(4_000_000).read_to_string().ok()?;
+    Some(text)
 }
 
 fn resolve_github(
@@ -115,7 +116,7 @@ fn resolve_github(
                 || n.eq_ignore_ascii_case("SHA256SUMS")
                 || n.eq_ignore_ascii_case("sha256sums.txt"))
                 && let Some(u) = a.get("browser_download_url").and_then(|u| u.as_str())
-                && let Some(t) = fetch_text(u)
+                && let Some(t) = f.fetch(u)
                 && let Some(h) = parse_sum_file(&t, filename)
             {
                 return Some((h, format!("GitHub release asset {n}")));
@@ -231,7 +232,9 @@ mod tests {
     #[test]
     fn github_sha256_asset_when_no_digest() {
         let api = "https://api.github.com/repos/o/r/releases";
-        let asset = "https://github.com/o/r/releases/download/v1/file.iso.sha256";
+        // Deliberately not the same-dir candidate URL, so only the release-asset
+        // branch (resolve_github -> f.fetch) can produce this answer.
+        let asset = "https://github.com/o/r/releases/download/v1/checksums/file.iso.sha256";
         let f = map(&[
             (
                 api,

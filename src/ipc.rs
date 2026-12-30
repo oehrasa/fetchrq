@@ -5,10 +5,14 @@
 //! forwards browser requests here.
 
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
+
+/// Cap on a single request line, so a local client cannot make the reader grow
+/// memory without bound.
+const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 
 pub enum IpcMsg {
     Add {
@@ -20,8 +24,12 @@ pub enum IpcMsg {
 }
 
 pub fn socket_path() -> PathBuf {
-    let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(dir).join("fetchrq.sock")
+    // Prefer the user-private runtime dir. Never fall back to a shared /tmp:
+    // a predictable socket in a world-writable directory is a hijack target.
+    match std::env::var("XDG_RUNTIME_DIR") {
+        Ok(dir) if !dir.is_empty() => PathBuf::from(dir).join("fetchrq.sock"),
+        _ => crate::model::config_dir().join("fetchrq.sock"),
+    }
 }
 
 pub struct IpcServer {
@@ -67,7 +75,12 @@ fn handle(stream: UnixStream, tx: Sender<IpcMsg>) {
     let mut reader = BufReader::new(reader_stream);
     let mut writer = stream;
     let mut line = String::new();
-    if reader.read_line(&mut line).is_err() {
+    if reader
+        .by_ref()
+        .take(MAX_REQUEST_BYTES)
+        .read_line(&mut line)
+        .is_err()
+    {
         return;
     }
     let Ok(req) = serde_json::from_str::<Value>(&line) else {

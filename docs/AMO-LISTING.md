@@ -32,12 +32,12 @@ https://github.com/oehrasa/fetchrq (see "Firefox connector" in the README).
 
 ## Permissions justification (for reviewers)
 
-- `downloads` - to detect a new download, ask fetchrq for its size, cancel it
+- `downloads`: to detect a new download, ask fetchrq for its size, cancel it
   in Firefox and re-queue it in fetchrq.
-- `nativeMessaging` - to send the download's URL/filename to the
+- `nativeMessaging`: to send the download's URL/filename to the
   user-installed native host `com.fetchrq.connector` on the same machine.
-- `storage` - to keep the user's options (minimum size, allowlist, toggle).
-- optional `*://*/*` - requested from the popup, used only to read the page
+- `storage`: to keep the user's options (minimum size, allowlist, toggle).
+- optional `*://*/*`: requested from the popup, used only to read the page
   that offered a download to look for a published checksum. Nothing is sent
   off the machine.
 
