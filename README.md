@@ -15,12 +15,12 @@ multi-segment download and it may still call the file "complete" even when a
 segment is corrupt (right size, wrong bytes). fetchrq was written after exactly
 that happened with several ISOs:
 
-- **Verification is not optional** - every download carries an expected
+- **Verification is not optional.** Every download carries an expected
   SHA-256 (given, discovered, or explicitly marked unverified), and
   `complete` means the hash matched.
-- **Resume safety** - remote size/ETag/Last-Modified are captured and compared
+- **Resume safety.** Remote size/ETag/Last-Modified are captured and compared
   before resuming; a changed remote file discards the partial data.
-- **Control always works** - start/pause/remove go through aria2's RPC; no
+- **Control always works.** Start/pause/remove go through aria2's RPC; no
   stuck "scheduled but unstoppable" queue.
 
 ## Features
@@ -88,7 +88,7 @@ src/
 ├── aria2.rs     aria2c child process + JSON-RPC client
 ├── engine.rs    EngineControl/EngineStatus/DownloadEngine traits (+ MockEngine)
 ├── services.rs  ChecksumSource/VerificationLog/Notifier traits and impls
-├── checksum.rs  checksum discovery (release APIs, sum files) - injectable fetcher
+├── checksum.rs  checksum discovery (release APIs, sum files). Injectable fetcher
 ├── ipc.rs       unix-socket API for the browser connector
 ├── model.rs     QueueItem/Settings, persistence, helpers (window, tail, rotate)
 ├── tray.rs      StatusNotifier tray icon (ksni)

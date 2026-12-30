@@ -1,9 +1,10 @@
 use crate::aria2::Aria2;
 use crate::engine::DownloadEngine;
 use crate::model::{
-    QueueItem, Settings, in_window, load_queue, load_settings, parse_hhmm, save_queue,
+    QueueItem, Settings, State, in_window, load_queue, load_settings, parse_hhmm, save_queue,
     save_settings, sha256_file,
 };
+use crate::precheck::{PrecheckOutcome, ScanIndex, run_precheck};
 use crate::services::{ChecksumSource, Notifier, VerificationLog};
 use crate::tray::TrayAction;
 use chrono::Local;
@@ -119,8 +120,8 @@ pub struct FetchrqApp {
     confirm_remove: Option<u64>,
     total_speed: f64,
     last_save: Instant,
-    dedupe_tx: Sender<(u64, Option<String>)>,
-    dedupe_rx: Receiver<(u64, Option<String>)>,
+    precheck_tx: Sender<(u64, PrecheckOutcome)>,
+    precheck_rx: Receiver<(u64, PrecheckOutcome)>,
     filter: String,
     scan_index: ScanIndex,
 }
@@ -137,13 +138,13 @@ impl FetchrqApp {
         let mut queue = load_queue();
         // downloads from a previous run can't be reconciled to a live gid reliably
         for it in &mut queue {
-            if matches!(it.state.as_str(), "downloading" | "verifying") {
-                it.state = "paused".into();
+            if matches!(it.state, State::Downloading | State::Verifying) {
+                it.state = State::Paused;
             }
         }
         let (hash_tx, hash_rx) = channel();
         let (resolve_tx, resolve_rx) = channel();
-        let (dedupe_tx, dedupe_rx) = channel();
+        let (precheck_tx, precheck_rx) = channel();
         let lock = Self::take_lock();
         // Never start a second engine: another fetchrq instance owns the lock.
         let (aria, aria_error, aria_rx) = if lock.is_none() {
@@ -216,8 +217,8 @@ impl FetchrqApp {
             confirm_remove: None,
             total_speed: 0.0,
             last_save: Instant::now() - Duration::from_secs(5),
-            dedupe_tx,
-            dedupe_rx,
+            precheck_tx,
+            precheck_rx,
             filter: String::new(),
             scan_index: std::sync::Arc::new(
                 std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -241,8 +242,8 @@ impl FetchrqApp {
                     if let Some(aria) = &self.aria {
                         let _ = aria.pause_all();
                         for it in &mut self.queue {
-                            if it.state == "downloading" {
-                                it.state = "paused".into();
+                            if it.state == State::Downloading {
+                                it.state = State::Paused;
                             }
                         }
                         self.dirty = true;
@@ -318,6 +319,18 @@ impl FetchrqApp {
             self.say("No http(s) URL found to add");
             return;
         }
+        // Skip URLs already queued (unless the earlier one is terminal, so a
+        // completed/failed item can be re-added).
+        let before = urls.len();
+        let urls: Vec<String> = urls
+            .into_iter()
+            .filter(|u| !self.queue.iter().any(|q| q.url == *u && !q.is_terminal()))
+            .collect();
+        let skipped = before - urls.len();
+        if urls.is_empty() {
+            self.say("Those URLs are already in the queue");
+            return;
+        }
         let base = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64 * 1000)
@@ -349,69 +362,25 @@ impl FetchrqApp {
         self.new_hash.clear();
         self.finish_done = false;
         self.dirty = true;
-        self.say(format!("Added {n} download(s)"));
-    }
-
-    /// Before adding/resuming: remember the remote size/ETag/Last-Modified, or
-    /// refuse to resume if the remote file changed (partial data is then junk).
-    fn validate_remote(&mut self, idx: usize) -> Result<(), String> {
-        let url = self.queue[idx].url.clone();
-        // Some servers refuse HEAD: then we simply have no metadata to compare.
-        let Ok((size, etag, lm)) = crate::aria2::head_remote(&url) else {
-            return Ok(());
-        };
-        let it = &self.queue[idx];
-        let changed = crate::model::remote_changed(
-            &(it.remote_size, it.etag.clone(), it.last_modified.clone()),
-            &(size, etag.clone(), lm.clone()),
-        );
-        if changed {
-            let gid = it.gid.clone();
-            let path = it.file_path.clone();
-            let it = &mut self.queue[idx];
-            if let Some(p) = &path {
-                let _ = std::fs::remove_file(p.as_str());
-                let _ = std::fs::remove_file(format!("{p}.aria2"));
-            }
-            if let (Some(g), Some(aria)) = (gid, &self.aria) {
-                let _ = aria.remove(&g);
-            }
-            it.gid = None;
-            it.state = "error".into();
-            it.remote_size = size;
-            it.etag = etag;
-            it.last_modified = lm;
-            self.dirty = true;
-            return Err(
-                "remote file changed since the download started; partial data discarded".into(),
-            );
+        if skipped > 0 {
+            self.say(format!(
+                "Added {n} download(s) ({skipped} duplicate skipped)"
+            ));
+        } else {
+            self.say(format!("Added {n} download(s)"));
         }
-        let it = &mut self.queue[idx];
-        it.remote_size = size.or(it.remote_size);
-        it.etag = etag.or(it.etag.clone());
-        it.last_modified = lm.or(it.last_modified.clone());
-        self.dirty = true;
-        Ok(())
     }
 
-    /// Kick off the dedupe scan on a worker thread (never on the UI thread).
-    /// Returns true when the item was handed to the worker.
-    fn find_existing(&mut self, idx: usize) -> bool {
-        let (hash, size, dir, id) = {
-            let it = &self.queue[idx];
-            (it.checksum.clone(), it.remote_size, it.dir.clone(), it.id)
-        };
-        let (Some(hash), Some(size)) = (hash, size) else {
-            return false;
-        };
-        self.queue[idx].state = "checking".into();
-        let tx = self.dedupe_tx.clone();
-        let index = self.scan_index.clone();
-        std::thread::spawn(move || {
-            let found = scan_for_existing(&dir, size, &hash, &index);
-            let _ = tx.send((id, found));
-        });
-        true
+    /// True when the master schedule allows downloads (or it is disabled).
+    fn global_window_open(&self, now: chrono::NaiveTime) -> bool {
+        if !self.settings.global_schedule {
+            return true;
+        }
+        schedule_window_open(
+            self.settings.global_start_at.as_deref(),
+            self.settings.global_stop_at.as_deref(),
+            now,
+        )
     }
 
     fn start_item(&mut self, idx: usize) {
@@ -419,23 +388,30 @@ impl FetchrqApp {
             self.say("Engine is still starting…");
             return;
         }
-        // A resumed/partial download must still match the remote file.
-        let has_partial = self.queue[idx].gid.is_some() || self.queue[idx].file_path.is_some();
-        if has_partial {
-            if let Err(e) = self.validate_remote(idx) {
-                self.say(e);
-                return;
-            }
-        } else if let Err(e) = self.validate_remote(idx) {
-            // metadata is best-effort: a server without HEAD support shouldn't block us
-            let _ = e;
-        }
-        // Content-addressed dedupe: don't fetch what we already have.
-        // The scan runs on a worker thread (result handled in tick()).
-        if self.queue[idx].gid.is_none() && self.find_existing(idx) {
+        if !self.global_window_open(Local::now().time()) {
+            self.say("Outside the global schedule window");
             return;
         }
-        self.start_item_now(idx);
+        // Remote validation (HEAD) and the content-addressed dedupe scan run on
+        // a worker thread so the UI never blocks on network or disk. The result
+        // is applied in tick().
+        let (url, dir, checksum, id, old, gid_is_some) = {
+            let it = &self.queue[idx];
+            (
+                it.url.clone(),
+                it.dir.clone(),
+                it.checksum.clone(),
+                it.id,
+                (it.remote_size, it.etag.clone(), it.last_modified.clone()),
+                it.gid.is_some(),
+            )
+        };
+        let tx = self.precheck_tx.clone();
+        let index = self.scan_index.clone();
+        std::thread::spawn(move || {
+            let outcome = run_precheck(url, dir, checksum, old, gid_is_some, index);
+            let _ = tx.send((id, outcome));
+        });
     }
 
     /// The actual engine call, without checks (already validated/scan done).
@@ -459,7 +435,7 @@ impl FetchrqApp {
         };
         match r {
             Ok(()) => {
-                self.queue[idx].state = "downloading".into();
+                self.queue[idx].state = State::Downloading;
                 self.dirty = true;
             }
             Err(e) => self.say(format!("Start failed: {e:#}")),
@@ -470,7 +446,7 @@ impl FetchrqApp {
         if let (Some(aria), Some(g)) = (&self.aria, self.queue[idx].gid.clone()) {
             match aria.pause(&g) {
                 Ok(()) => {
-                    self.queue[idx].state = "paused".into();
+                    self.queue[idx].state = State::Paused;
                     self.dirty = true;
                 }
                 Err(e) => self.say(format!("Pause failed: {e:#}")),
@@ -514,7 +490,7 @@ impl FetchrqApp {
         }
         self.queue[idx].gid = None;
         self.queue[idx].retry_count += 1;
-        self.queue[idx].state = "waiting".into();
+        self.queue[idx].state = State::Waiting;
         self.start_item(idx);
     }
 
@@ -526,7 +502,7 @@ impl FetchrqApp {
             .show(ui, |ui| {
                 let mut rows: Vec<(String, String)> = vec![
                     ("URL".into(), it.url.clone()),
-                    ("State".into(), it.state.clone()),
+                    ("State".into(), it.state.to_string()),
                     ("GID".into(), it.gid.clone().unwrap_or_default()),
                     ("File".into(), it.file_path.clone().unwrap_or_default()),
                     (
@@ -549,22 +525,18 @@ impl FetchrqApp {
                     ("Retries".into(), it.retry_count.to_string()),
                 ];
                 if let Some(st) = &it.last_status {
-                    for key in [
-                        "status",
-                        "connections",
-                        "downloadSpeed",
-                        "completedLength",
-                        "totalLength",
-                        "errorCode",
-                        "errorMessage",
-                    ] {
-                        if let Some(v) = st.get(key) {
-                            let val = v
-                                .as_str()
-                                .map(str::to_string)
-                                .unwrap_or_else(|| v.to_string());
-                            rows.push((key.into(), val));
-                        }
+                    rows.push(("Engine status".into(), st.status.clone()));
+                    rows.push(("Download speed".into(), st.download_speed.to_string()));
+                    rows.push(("Completed".into(), st.completed_length.to_string()));
+                    rows.push(("Total".into(), st.total_length.to_string()));
+                    if let Some(c) = st.connections {
+                        rows.push(("Connections".into(), c.to_string()));
+                    }
+                    if let Some(e) = &st.error_code {
+                        rows.push(("Error code".into(), e.clone()));
+                    }
+                    if let Some(m) = &st.error_message {
+                        rows.push(("Error message".into(), m.clone()));
                     }
                 }
                 egui::Grid::new("details")
@@ -711,26 +683,10 @@ impl FetchrqApp {
                     else {
                         continue;
                     };
-                    let status = st
-                        .get("status")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let done = st
-                        .get("completedLength")
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .unwrap_or(0.0);
-                    let total = st
-                        .get("totalLength")
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .unwrap_or(0.0);
-                    let speed = st
-                        .get("downloadSpeed")
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .unwrap_or(0.0);
+                    let status = st.status.clone();
+                    let done = st.completed_length as f64;
+                    let total = st.total_length as f64;
+                    let speed = st.download_speed as f64;
                     total_speed += speed;
                     self.queue[i].progress = if total > 0.0 {
                         (done / total) as f32
@@ -738,28 +694,25 @@ impl FetchrqApp {
                         0.0
                     };
                     self.queue[i].speed = format!("{:.1} KB/s", speed / 1024.0);
-                    if let Some(p) = st
-                        .get("files")
-                        .and_then(|f| f.get(0))
-                        .and_then(|f| f.get("path"))
-                        .and_then(|p| p.as_str())
-                    {
-                        self.queue[i].file_path = Some(p.to_string());
+                    self.queue[i].eta = format_eta(st.eta_seconds());
+                    if let Some(p) = &st.file_path {
+                        self.queue[i].file_path = Some(p.clone());
                     }
-                    // raw JSON only for the selected row (keeps memory flat)
+                    // typed status only for the selected row (keeps memory flat)
                     self.queue[i].last_status = if self.selected == Some(i) {
                         Some(st.clone())
                     } else {
                         None
                     };
+                    let prev_state = self.queue[i].state;
                     match status.as_str() {
-                        "active" => self.queue[i].state = "downloading".into(),
+                        "active" => self.queue[i].state = State::Downloading,
                         "waiting" => {
-                            if self.queue[i].state != "scheduled" {
-                                self.queue[i].state = "waiting".into();
+                            if self.queue[i].state != State::Scheduled {
+                                self.queue[i].state = State::Waiting;
                             }
                         }
-                        "paused" => self.queue[i].state = "paused".into(),
+                        "paused" => self.queue[i].state = State::Paused,
                         "complete" => {
                             let cs = self.queue[i].checksum.clone();
                             let fp = self.queue[i].file_path.clone();
@@ -769,7 +722,7 @@ impl FetchrqApp {
                             ) {
                                 match (cs, fp) {
                                     (Some(exp), Some(path)) => {
-                                        self.queue[i].state = "verifying".into();
+                                        self.queue[i].state = State::Verifying;
                                         let id = self.queue[i].id;
                                         let tx = self.hash_tx.clone();
                                         std::thread::spawn(move || {
@@ -778,12 +731,12 @@ impl FetchrqApp {
                                             let _ = tx.send((id, ok_hash));
                                         });
                                     }
-                                    _ => self.queue[i].state = "complete".into(),
+                                    _ => self.queue[i].state = State::Complete,
                                 }
                             }
                         }
                         "error" => {
-                            let code = st.get("errorCode").and_then(|v| v.as_str()).unwrap_or("");
+                            let code = st.error_code.as_deref().unwrap_or("");
                             if code == "32" {
                                 // aria2's own checksum check failed: same handling
                                 // as our verifier (quarantine + one retry).
@@ -792,16 +745,16 @@ impl FetchrqApp {
                                 let id = self.queue[i].id;
                                 let tx = self.hash_tx.clone();
                                 if let (Some(exp), Some(path)) = (cs, fp) {
-                                    self.queue[i].state = "verifying".into();
+                                    self.queue[i].state = State::Verifying;
                                     std::thread::spawn(move || {
                                         let ok_hash = sha256_file(&path).ok().filter(|h| *h == exp);
                                         let _ = tx.send((id, ok_hash));
                                     });
                                 } else {
-                                    self.queue[i].state = "checksum-failed".into();
+                                    self.queue[i].state = State::ChecksumFailed;
                                 }
                             } else {
-                                self.queue[i].state = "error".into();
+                                self.queue[i].state = State::Error;
                             }
                         }
                         "" => {
@@ -812,10 +765,10 @@ impl FetchrqApp {
                                 self.queue[i].gid = None;
                                 self.queue[i].status_failures = 0;
                                 if !matches!(
-                                    self.queue[i].state.as_str(),
-                                    "complete" | "checksum-failed" | "error"
+                                    self.queue[i].state,
+                                    State::Complete | State::ChecksumFailed | State::Error
                                 ) {
-                                    self.queue[i].state = "waiting".into();
+                                    self.queue[i].state = State::Waiting;
                                 }
                                 self.dirty = true;
                             }
@@ -823,6 +776,9 @@ impl FetchrqApp {
                         _ => {
                             self.queue[i].status_failures = 0;
                         }
+                    }
+                    if self.queue[i].state != prev_state {
+                        self.dirty = true;
                     }
                 }
             }
@@ -836,7 +792,7 @@ impl FetchrqApp {
             };
             match hash {
                 Some(h) => {
-                    self.queue[pos].state = "complete".into();
+                    self.queue[pos].state = State::Complete;
                     self.queue[pos].verified_hash = Some(h.clone());
                     let it = &self.queue[pos];
                     let path = it.file_path.clone().unwrap_or_default();
@@ -854,7 +810,7 @@ impl FetchrqApp {
                     self.say("Checksum failed - retrying once from scratch");
                     self.retry_item(pos);
                 }
-                None => self.queue[pos].state = "checksum-failed".into(),
+                None => self.queue[pos].state = State::ChecksumFailed,
             }
             self.dirty = true;
         }
@@ -898,6 +854,18 @@ impl FetchrqApp {
                         let _ = reply.send(serde_json::json!({"ok": false, "error": "empty url"}));
                         continue;
                     }
+                    // Don't queue the same URL twice while it is still pending.
+                    if let Some(existing) =
+                        self.queue.iter().find(|q| q.url == url && !q.is_terminal())
+                    {
+                        let _ = reply.send(serde_json::json!({
+                            "ok": true,
+                            "id": existing.id,
+                            "duplicate": true
+                        }));
+                        self.say(format!("Already queued: {url}"));
+                        continue;
+                    }
                     let id = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_millis() as u64 * 1000)
@@ -928,34 +896,67 @@ impl FetchrqApp {
             }
         }
 
-        // ---- dedupe scan results (worker thread, keeps the UI responsive)
-        while let Ok((id, found)) = self.dedupe_rx.try_recv() {
+        // ---- validation + dedupe results (worker thread, keeps the UI responsive)
+        while let Ok((id, outcome)) = self.precheck_rx.try_recv() {
             let Some(idx) = self.queue.iter().position(|q| q.id == id) else {
                 continue;
             };
-            match found {
-                Some(path) => {
-                    let hash = self.queue[idx].checksum.clone().unwrap_or_default();
-                    let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-                    self.queue[idx].file_path = Some(path);
-                    self.queue[idx].verified_hash = Some(hash);
-                    self.queue[idx].state = "complete".into();
-                    self.queue[idx].progress = 1.0;
-                    self.dirty = true;
-                    self.say(format!(
-                        "Already present locally: {name} - skipped download"
-                    ));
-                    self.notifier
-                        .notify("fetchrq", &format!("Already present: {name}"));
+            let has_partial = self.queue[idx].gid.is_some() || self.queue[idx].file_path.is_some();
+            if outcome.changed && has_partial {
+                // Remote file changed under a partial download: discard the junk.
+                let gid = self.queue[idx].gid.clone();
+                let path = self.queue[idx].file_path.clone();
+                let it = &mut self.queue[idx];
+                if let Some(p) = &path {
+                    let _ = std::fs::remove_file(p.as_str());
+                    let _ = std::fs::remove_file(format!("{p}.aria2"));
                 }
-                None => self.start_item_now(idx),
+                if let (Some(g), Some(aria)) = (gid, &self.aria) {
+                    let _ = aria.remove(&g);
+                }
+                it.gid = None;
+                it.state = State::Error;
+                if let Some((size, etag, lm)) = outcome.meta {
+                    it.remote_size = size;
+                    it.etag = etag;
+                    it.last_modified = lm;
+                }
+                self.dirty = true;
+                self.say("remote file changed since the download started; partial data discarded");
+                continue;
             }
+            // Store best-effort metadata.
+            {
+                let it = &mut self.queue[idx];
+                if let Some((size, etag, lm)) = outcome.meta {
+                    it.remote_size = size.or(it.remote_size);
+                    it.etag = etag.or(it.etag.clone());
+                    it.last_modified = lm.or(it.last_modified.clone());
+                }
+            }
+            self.dirty = true;
+            if let Some(path) = outcome.existing {
+                let hash = self.queue[idx].checksum.clone().unwrap_or_default();
+                let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+                self.queue[idx].file_path = Some(path);
+                self.queue[idx].verified_hash = Some(hash);
+                self.queue[idx].state = State::Complete;
+                self.queue[idx].progress = 1.0;
+                self.say(format!(
+                    "Already present locally: {name} - skipped download"
+                ));
+                self.notifier
+                    .notify("fetchrq", &format!("Already present: {name}"));
+                continue;
+            }
+            self.start_item_now(idx);
         }
 
         // ---- scheduler
         // Start/stop only the items we manage; never pause_all/unpause_all,
         // which would override downloads the user paused by hand.
         let now = Local::now().time();
+        let global_ok = self.global_window_open(now);
         let mut to_start: Vec<usize> = Vec::new();
         let mut to_stop: Vec<usize> = Vec::new();
         for i in 0..self.queue.len() {
@@ -972,17 +973,25 @@ impl FetchrqApp {
                 (None, None) => false,
             };
             if in_win {
-                if matches!(it.state.as_str(), "scheduled" | "waiting") {
-                    it.state = "scheduled".into();
+                if global_ok && matches!(it.state, State::Scheduled | State::Waiting) {
+                    it.state = State::Scheduled;
                     to_start.push(i);
                 }
-            } else if matches!(it.state.as_str(), "scheduled" | "downloading") {
+            } else if matches!(it.state, State::Scheduled | State::Downloading) {
                 it.state = if it.daily {
-                    "scheduled".into()
+                    State::Scheduled
                 } else {
-                    "waiting".into()
+                    State::Waiting
                 };
                 to_stop.push(i);
+            }
+        }
+        // Global master window closed: pause everything currently downloading.
+        if !global_ok {
+            for (i, it) in self.queue.iter().enumerate() {
+                if it.state == State::Downloading && !to_stop.contains(&i) {
+                    to_stop.push(i);
+                }
             }
         }
         for i in to_stop {
@@ -1088,7 +1097,7 @@ impl FetchrqApp {
 
     /// Run the post-download hook with context in the environment.
     fn run_hook(&mut self, cmd: &str) {
-        let last = self.queue.iter().rev().find(|q| q.state == "complete");
+        let last = self.queue.iter().rev().find(|q| q.state == State::Complete);
         let file = last.and_then(|q| q.file_path.clone()).unwrap_or_default();
         let dir = std::path::Path::new(&file)
             .parent()
@@ -1155,6 +1164,76 @@ impl FetchrqApp {
         ui.label(
             "The scheduler runs while fetchrq is open. Leave the times empty for no schedule.",
         );
+    }
+
+    /// Pick a JSON path with zenity (save or open) for queue import/export.
+    fn pick_json_path(title: &str, save: bool) -> Option<std::path::PathBuf> {
+        let mut c = std::process::Command::new("zenity");
+        c.args(["--file-selection", &format!("--title={title}")]);
+        if save {
+            c.args(["--save", "--confirm-overwrite"]);
+        }
+        let out = c.args(["--file-filter=JSON | *.json"]).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!s.is_empty()).then(|| std::path::PathBuf::from(s))
+    }
+
+    fn export_queue_ui(&mut self) {
+        let Some(path) = Self::pick_json_path("Export fetchrq queue", true) else {
+            return;
+        };
+        match crate::model::export_queue(&path, &self.queue) {
+            Ok(()) => self.say(format!(
+                "Exported {} item(s) to {}",
+                self.queue.len(),
+                path.display()
+            )),
+            Err(e) => self.say(format!("Export failed: {e}")),
+        }
+    }
+
+    fn import_queue_ui(&mut self) {
+        let Some(path) = Self::pick_json_path("Import fetchrq queue", false) else {
+            return;
+        };
+        match crate::model::import_queue_file(&path) {
+            Ok(items) => {
+                let base = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64 * 1000)
+                    .unwrap_or(0);
+                let mut added = 0;
+                for (k, mut it) in items.into_iter().enumerate() {
+                    // Fresh id/state; never inherit a stale gid or file path.
+                    it.id = base + k as u64;
+                    it.gid = None;
+                    it.state = State::Waiting;
+                    it.progress = 0.0;
+                    it.file_path = None;
+                    it.verified_hash = None;
+                    it.eta.clear();
+                    if self
+                        .queue
+                        .iter()
+                        .any(|q| q.url == it.url && !q.is_terminal())
+                    {
+                        continue;
+                    }
+                    self.queue.push(it);
+                    added += 1;
+                }
+                self.dirty = true;
+                self.finish_done = false;
+                self.say(format!(
+                    "Imported {added} item(s) (queue now {} rows)",
+                    self.queue.len()
+                ));
+            }
+            Err(e) => self.say(format!("Import failed: {e}")),
+        }
     }
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
@@ -1264,10 +1343,6 @@ impl FetchrqApp {
             {
                 save = true;
             }
-            if ui.button("Preset: oehsync fetch lyrics").clicked() {
-                self.settings.finish_command = "fetch-lyrics \"$FETCHRQ_LAST_DIR\"".into();
-                save = true;
-            }
             ui.small(
                 "Env: FETCHRQ_LAST_FILE, FETCHRQ_LAST_DIR, FETCHRQ_LAST_HASH, FETCHRQ_QUEUE_COUNT",
             );
@@ -1299,6 +1374,34 @@ impl FetchrqApp {
         {
             save = true;
         }
+
+        ui.separator();
+        ui.heading("Global schedule");
+        if ui
+            .checkbox(
+                &mut self.settings.global_schedule,
+                "Only download inside this window",
+            )
+            .changed()
+        {
+            save = true;
+        }
+        ui.add_enabled_ui(self.settings.global_schedule, |ui| {
+            save |= time_field(ui, "Start at", &mut self.settings.global_start_at);
+            save |= time_field(ui, "Stop at", &mut self.settings.global_stop_at);
+        });
+        ui.small("Applies to every download; active ones pause outside the window.");
+
+        ui.separator();
+        ui.heading("Queue file");
+        ui.horizontal(|ui| {
+            if ui.button("Export…").clicked() {
+                self.export_queue_ui();
+            }
+            if ui.button("Import…").clicked() {
+                self.import_queue_ui();
+            }
+        });
 
         ui.separator();
         ui.heading("Integrity");
@@ -1353,7 +1456,7 @@ impl eframe::App for FetchrqApp {
             if self
                 .queue
                 .get(i)
-                .map(|q| q.state == "downloading")
+                .map(|q| q.state == State::Downloading)
                 .unwrap_or(false)
             {
                 self.pause_item(i);
@@ -1485,8 +1588,8 @@ impl eframe::App for FetchrqApp {
                         let _ = a.pause_all();
                     }
                     for it in &mut self.queue {
-                        if it.state == "downloading" {
-                            it.state = "paused".into();
+                        if it.state == State::Downloading {
+                            it.state = State::Paused;
                         }
                     }
                     self.dirty = true;
@@ -1516,14 +1619,18 @@ impl eframe::App for FetchrqApp {
                 let active = self
                     .queue
                     .iter()
-                    .filter(|q| q.state == "downloading")
+                    .filter(|q| q.state == State::Downloading)
                     .count();
                 let waiting = self
                     .queue
                     .iter()
                     .filter(|q| matches!(q.state.as_str(), "waiting" | "scheduled" | "paused"))
                     .count();
-                let done = self.queue.iter().filter(|q| q.state == "complete").count();
+                let done = self
+                    .queue
+                    .iter()
+                    .filter(|q| q.state == State::Complete)
+                    .count();
                 ui.label(format!(
                     "{active} active · {waiting} waiting · {done} done · ↓ {:.1} KB/s",
                     self.total_speed / 1024.0
@@ -1648,14 +1755,14 @@ impl eframe::App for FetchrqApp {
                                         .clone()
                                         .unwrap_or_else(|| self.queue[i].url.clone())
                                         .to_lowercase(),
-                                    _ => self.queue[i].state.clone(),
+                                    _ => self.queue[i].state.to_string(),
                                 });
                                 if !self.sort_asc {
                                     order.reverse();
                                 }
                             }
                             for i in order {
-                                let (name, state, progress, speed, cs, path, url) = {
+                                let (name, state, progress, speed, cs, path, url, eta) = {
                                     let it = &self.queue[i];
                                     let name = it
                                         .file_path
@@ -1671,12 +1778,13 @@ impl eframe::App for FetchrqApp {
                                     };
                                     (
                                         name,
-                                        it.state.clone(),
+                                        it.state,
                                         it.progress,
                                         it.speed.clone(),
                                         cs,
                                         it.file_path.clone(),
                                         it.url.clone(),
+                                        it.eta.clone(),
                                     )
                                 };
                                 let needle = self.filter.trim().to_lowercase();
@@ -1723,14 +1831,19 @@ impl eframe::App for FetchrqApp {
                                 };
                                 ui.colored_label(
                                     state_color,
-                                    format!("{} {}", state_icon(&state), state),
+                                    format!("{} {}", state_icon(state), state),
                                 );
                                 ui.add(
                                     egui::ProgressBar::new(progress)
                                         .text(format!("{:.0}%", progress * 100.0))
                                         .desired_width(140.0),
                                 );
-                                ui.label(&speed);
+                                let speed_text = if eta.is_empty() {
+                                    speed
+                                } else {
+                                    format!("{speed} · ETA {eta}")
+                                };
+                                ui.label(speed_text);
                                 ui.label(cs);
                                 ui.end_row();
                             }
@@ -1849,70 +1962,43 @@ fn open_actions(ui: &mut egui::Ui, path: Option<&str>) {
     }
 }
 
-/// Per-directory `(path, size)` index, built once and reused.
-pub type ScanIndex = std::sync::Arc<
-    std::sync::Mutex<std::collections::HashMap<String, Vec<(std::path::PathBuf, u64)>>>,
->;
-
-/// Look for a local file with the expected size and SHA-256.
-/// Bounded: max 200 folders per index build, max 20 size-matching candidates hashed.
-fn scan_for_existing(dir: &str, size: u64, hash: &str, index: &ScanIndex) -> Option<String> {
-    let candidates: Vec<std::path::PathBuf> = {
-        let mut idx = index.lock().unwrap();
-        let entries = idx.entry(dir.to_string()).or_insert_with(|| {
-            let mut out = Vec::new();
-            let mut stack = vec![std::path::PathBuf::from(dir)];
-            while let Some(d) = stack.pop() {
-                let Ok(rd) = std::fs::read_dir(&d) else {
-                    continue;
-                };
-                for e in rd.flatten() {
-                    let p = e.path();
-                    if p.is_dir() {
-                        if stack.len() < 200 {
-                            stack.push(p);
-                        }
-                        continue;
-                    }
-                    if let Ok(md) = e.metadata() {
-                        out.push((p, md.len()));
-                    }
-                }
-            }
-            out
-        });
-        entries
-            .iter()
-            .filter(|(_, len)| *len == size)
-            .take(21)
-            .map(|(p, _)| p.clone())
-            .collect()
-    };
-    if candidates.len() > 20 {
-        return None;
+/// True when `now` is inside an optional `[start, stop)` window (open-ended if
+/// only one side is set; always true when neither is set).
+fn schedule_window_open(start: Option<&str>, stop: Option<&str>, now: chrono::NaiveTime) -> bool {
+    let start = start.and_then(parse_hhmm);
+    let stop = stop.and_then(parse_hhmm);
+    match (start, stop) {
+        (Some(s), Some(e)) => in_window(now, s, e),
+        (Some(s), None) => now >= s,
+        (None, Some(e)) => now < e,
+        (None, None) => true,
     }
-    for p in candidates {
-        if let Ok(h) = crate::model::sha256_file(&p.to_string_lossy())
-            && h == hash
-        {
-            return Some(p.to_string_lossy().to_string());
-        }
-    }
-    None
 }
 
-/// Small icon for a download state (the state strings are persisted as-is).
-fn state_icon(state: &str) -> &'static str {
+/// Human-readable remaining time for an ETA in seconds ("" when unknown).
+fn format_eta(secs: Option<u64>) -> String {
+    let Some(s) = secs else {
+        return String::new();
+    };
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+    } else {
+        format!("{:02}:{:02}", s / 60, s % 60)
+    }
+}
+
+/// Small icon for a download state.
+fn state_icon(state: State) -> &'static str {
     match state {
-        "downloading" => "⬇",
-        "complete" => "✔",
-        "checksum-failed" => "✖",
-        "error" => "⚠",
-        "paused" => "⏸",
-        "scheduled" => "🕒",
-        "verifying" => "🔎",
-        "checking" => "…",
-        _ => "•",
+        State::Downloading => "⬇",
+        State::Complete => "✔",
+        State::ChecksumFailed => "✖",
+        State::Error => "⚠",
+        State::Paused => "⏸",
+        State::Scheduled => "🕒",
+        State::Verifying => "🔎",
+        State::Checking => "…",
+        State::Waiting => "•",
     }
 }
 
@@ -1992,54 +2078,43 @@ mod ui_tests {
     use super::*;
 
     #[test]
-    fn scan_finds_matching_file() {
-        let dir = std::env::temp_dir().join(format!("fetchrq-scan-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("sub")).unwrap();
-        let content = b"hello fetchrq";
-        std::fs::write(dir.join("sub/a.bin"), content).unwrap();
-        std::fs::write(dir.join("b.bin"), b"other").unwrap();
-        let h = crate::model::sha256_file(dir.join("sub/a.bin").to_str().unwrap()).unwrap();
-        let index: ScanIndex = Default::default();
-        let found = scan_for_existing(dir.to_str().unwrap(), content.len() as u64, &h, &index);
-        assert_eq!(
-            found,
-            Some(dir.join("sub/a.bin").to_string_lossy().to_string())
-        );
-        assert_eq!(
-            scan_for_existing(
-                dir.to_str().unwrap(),
-                content.len() as u64,
-                &"0".repeat(64),
-                &index
-            ),
-            None
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn scan_is_bounded() {
-        let dir = std::env::temp_dir().join(format!("fetchrq-scan-cap-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        for i in 0..21 {
-            std::fs::write(dir.join(format!("f{i}.bin")), b"same-size!").unwrap();
-        }
-        // 21 same-size candidates exceed the cap of 20 -> give up (None)
-        let index: ScanIndex = Default::default();
-        assert_eq!(
-            scan_for_existing(dir.to_str().unwrap(), 10, &"0".repeat(64), &index),
-            None
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn tab_roundtrip() {
         for t in [Tab::Details, Tab::Log, Tab::Schedule, Tab::Settings] {
             assert_eq!(Tab::from_str(t.as_str()), t);
         }
         assert_eq!(Tab::from_str("nonsense"), Tab::Details);
+    }
+
+    #[test]
+    fn schedule_window_logic() {
+        let t = |s: &str| parse_hhmm(s).unwrap();
+        assert!(schedule_window_open(None, None, t("12:00")));
+        assert!(schedule_window_open(
+            Some("02:00"),
+            Some("06:00"),
+            t("03:00")
+        ));
+        assert!(!schedule_window_open(
+            Some("02:00"),
+            Some("06:00"),
+            t("07:00")
+        ));
+        assert!(schedule_window_open(
+            Some("22:00"),
+            Some("02:00"),
+            t("23:00")
+        ));
+        assert!(schedule_window_open(Some("02:00"), None, t("03:00")));
+        assert!(!schedule_window_open(Some("02:00"), None, t("01:00")));
+        assert!(schedule_window_open(None, Some("06:00"), t("05:00")));
+        assert!(!schedule_window_open(None, Some("06:00"), t("07:00")));
+    }
+
+    #[test]
+    fn eta_formats() {
+        assert_eq!(format_eta(None), "");
+        assert_eq!(format_eta(Some(5)), "00:05");
+        assert_eq!(format_eta(Some(65)), "01:05");
+        assert_eq!(format_eta(Some(3661)), "1:01:01");
     }
 }

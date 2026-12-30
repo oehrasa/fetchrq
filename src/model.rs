@@ -1,8 +1,22 @@
 use chrono::NaiveTime;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
+
+/// Write `contents` to `path` atomically: write a sibling temp file, flush it to
+/// disk, then rename over the target, so a crash can never leave half a file.
+fn write_atomic(path: &std::path::Path, contents: &str) -> io::Result<()> {
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp);
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(contents.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)
+}
 
 pub fn config_dir() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
@@ -35,6 +49,45 @@ fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Queue item lifecycle state. Persisted as a kebab-case string so existing
+/// `queue.json` files ("complete", "checksum-failed", ...) stay readable.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum State {
+    #[default]
+    Waiting,
+    Scheduled,
+    Downloading,
+    Paused,
+    Verifying,
+    Checking,
+    Complete,
+    ChecksumFailed,
+    Error,
+}
+
+impl State {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            State::Waiting => "waiting",
+            State::Scheduled => "scheduled",
+            State::Downloading => "downloading",
+            State::Paused => "paused",
+            State::Verifying => "verifying",
+            State::Checking => "checking",
+            State::Complete => "complete",
+            State::ChecksumFailed => "checksum-failed",
+            State::Error => "error",
+        }
+    }
+}
+
+impl std::fmt::Display for State {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct QueueItem {
     pub id: u64,
@@ -44,8 +97,8 @@ pub struct QueueItem {
     pub checksum: Option<String>, // hex sha256
     #[serde(default)]
     pub gid: Option<String>,
-    #[serde(default = "default_state")]
-    pub state: String, // waiting scheduled downloading paused verifying complete checksum-failed error
+    #[serde(default)]
+    pub state: State,
     #[serde(default)]
     pub start_at: Option<String>, // "HH:MM"
     #[serde(default)]
@@ -67,18 +120,16 @@ pub struct QueueItem {
     pub progress: f32,
     #[serde(skip)]
     pub speed: String,
+    #[serde(skip)]
+    pub eta: String,
     #[serde(default)]
     pub file_path: Option<String>,
     #[serde(skip)]
-    pub last_status: Option<serde_json::Value>,
+    pub last_status: Option<crate::engine::DownloadStatus>,
     #[serde(default)]
     pub verified_hash: Option<String>,
     #[serde(skip)]
     pub status_failures: u32,
-}
-
-fn default_state() -> String {
-    "waiting".into()
 }
 
 impl QueueItem {
@@ -89,7 +140,7 @@ impl QueueItem {
             dir,
             checksum,
             gid: None,
-            state: default_state(),
+            state: State::Waiting,
             start_at: None,
             stop_at: None,
             daily: false,
@@ -99,6 +150,7 @@ impl QueueItem {
             last_modified: None,
             progress: 0.0,
             speed: String::new(),
+            eta: String::new(),
             file_path: None,
             last_status: None,
             verified_hash: None,
@@ -108,8 +160,8 @@ impl QueueItem {
 
     pub fn is_terminal(&self) -> bool {
         matches!(
-            self.state.as_str(),
-            "complete" | "checksum-failed" | "error"
+            self.state,
+            State::Complete | State::ChecksumFailed | State::Error
         )
     }
 }
@@ -135,6 +187,10 @@ pub struct Settings {
     pub window_size: Option<[f32; 2]>,
     /// Last selected tab, restored on launch.
     pub tab: Option<String>,
+    /// Master download window: when enabled, downloads only run inside it.
+    pub global_schedule: bool,
+    pub global_start_at: Option<String>,
+    pub global_stop_at: Option<String>,
 }
 
 impl Default for Settings {
@@ -154,6 +210,9 @@ impl Default for Settings {
             debug_log: false,
             window_size: None,
             tab: None,
+            global_schedule: false,
+            global_start_at: None,
+            global_stop_at: None,
         }
     }
 }
@@ -170,7 +229,7 @@ pub fn load_settings() -> Settings {
         // Persist the migration so the file matches what the app uses.
         s.download_dir = migrated;
         if let Ok(j) = serde_json::to_string_pretty(&s) {
-            let _ = fs::write(config_dir().join("config.json"), j);
+            let _ = write_atomic(&config_dir().join("config.json"), &j);
         }
     }
     s
@@ -189,7 +248,7 @@ pub fn migrate_download_dir(stored: &str, home: &str) -> String {
 pub fn save_settings(s: &Settings) {
     let path = config_dir().join("config.json");
     if let Ok(j) = serde_json::to_string_pretty(s) {
-        let _ = fs::write(path, j);
+        let _ = write_atomic(&path, &j);
     }
 }
 
@@ -204,8 +263,20 @@ pub fn load_queue() -> Vec<QueueItem> {
 pub fn save_queue(q: &[QueueItem]) {
     let path = config_dir().join("queue.json");
     if let Ok(j) = serde_json::to_string_pretty(q) {
-        let _ = fs::write(path, j);
+        let _ = write_atomic(&path, &j);
     }
+}
+
+/// Write the queue to an arbitrary path (user-facing export).
+pub fn export_queue(path: &std::path::Path, q: &[QueueItem]) -> Result<(), String> {
+    let j = serde_json::to_string_pretty(q).map_err(|e| e.to_string())?;
+    write_atomic(path, &j).map_err(|e| e.to_string())
+}
+
+/// Read a queue exported earlier.
+pub fn import_queue_file(path: &std::path::Path) -> Result<Vec<QueueItem>, String> {
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    serde_json::from_str(&text).map_err(|e| e.to_string())
 }
 
 pub fn parse_hhmm(s: &str) -> Option<NaiveTime> {
@@ -292,6 +363,41 @@ mod tests {
 
     fn t(s: &str) -> NaiveTime {
         parse_hhmm(s).unwrap()
+    }
+
+    #[test]
+    fn state_serde_roundtrip() {
+        for s in [
+            State::Waiting,
+            State::Scheduled,
+            State::Downloading,
+            State::Paused,
+            State::Verifying,
+            State::Checking,
+            State::Complete,
+            State::ChecksumFailed,
+            State::Error,
+        ] {
+            let j = serde_json::to_string(&s).unwrap();
+            assert_eq!(j, format!("\"{}\"", s.as_str()));
+            let back: State = serde_json::from_str(&j).unwrap();
+            assert_eq!(back, s);
+        }
+    }
+
+    #[test]
+    fn queue_export_import_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("fetchrq-qio-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("q.json");
+        let mut q = QueueItem::new(1, "https://x/f.iso".into(), "/tmp".into(), None);
+        q.state = State::Complete;
+        export_queue(&path, std::slice::from_ref(&q)).unwrap();
+        let back = import_queue_file(&path).unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].url, "https://x/f.iso");
+        assert_eq!(back[0].state, State::Complete);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

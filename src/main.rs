@@ -4,9 +4,13 @@ mod checksum;
 mod engine;
 mod ipc;
 mod model;
+mod precheck;
 mod services;
 mod tray;
 mod vlog;
+
+#[cfg(test)]
+mod perf;
 
 use std::time::{Duration, Instant};
 
@@ -20,12 +24,11 @@ fn main() -> eframe::Result {
         return eframe::Result::Ok(());
     }
     if let Some(pos) = args.iter().position(|a| a == "--add") {
-        let url = args.get(pos + 1).cloned().unwrap_or_default();
+        let (url, checksum) = parse_add_args(&args, pos);
         if url.is_empty() {
             eprintln!("usage: fetchrq --add <url> [sha256]");
             std::process::exit(2);
         }
-        let checksum = args.get(pos + 2).cloned();
         let req = serde_json::json!({"cmd": "add", "url": url, "checksum": checksum}).to_string();
         let launch = !args.iter().any(|a| a == "--no-launch");
         println!("{}", forward_to_app(&req, launch));
@@ -101,6 +104,19 @@ fn nmhost() -> i32 {
     }
 }
 
+/// Parse the positional arguments following `--add`: `(url, checksum)`. The
+/// checksum is the next non-flag argument, so a trailing `--no-launch` is never
+/// mistaken for a hash.
+fn parse_add_args(args: &[String], pos: usize) -> (String, Option<String>) {
+    let url = args.get(pos + 1).cloned().unwrap_or_default();
+    let checksum = args
+        .iter()
+        .skip(pos + 2)
+        .find(|a| !a.starts_with("--"))
+        .cloned();
+    (url, checksum)
+}
+
 fn forward_to_app(req: &str, launch_if_needed: bool) -> String {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
@@ -149,10 +165,11 @@ fn selftest(url: &str, expected: Option<String>) -> i32 {
         eprintln!("usage: fetchrq --selftest <url> [sha256]");
         return 2;
     }
-    let dir = "/tmp/opencode/fetchrq-test";
-    let _ = std::fs::create_dir_all(dir);
+    let dir = std::env::temp_dir().join("fetchrq-test");
+    let _ = std::fs::create_dir_all(&dir);
+    let dir = dir.to_string_lossy().to_string();
     let settings = model::Settings {
-        download_dir: dir.to_string(),
+        download_dir: dir.clone(),
         ..Default::default()
     };
 
@@ -163,7 +180,7 @@ fn selftest(url: &str, expected: Option<String>) -> i32 {
             return 1;
         }
     };
-    let gid = match aria.add_uri(url, dir, None) {
+    let gid = match aria.add_uri(url, &dir, None) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("FAIL addUri: {e:#}");
@@ -182,11 +199,9 @@ fn selftest(url: &str, expected: Option<String>) -> i32 {
         let Ok(st) = aria.tell_status(&gid) else {
             continue;
         };
-        let status = st.get("status").and_then(|v| v.as_str()).unwrap_or("");
-        if let Some(f) = st.get("files").and_then(|f| f.get(0))
-            && let Some(p) = f.get("path").and_then(|p| p.as_str())
-        {
-            path = p.to_string();
+        let status = st.status.as_str();
+        if let Some(p) = &st.file_path {
+            path = p.clone();
         }
         match status {
             "complete" => break,
@@ -214,4 +229,28 @@ fn selftest(url: &str, expected: Option<String>) -> i32 {
     }
     println!("SELFTEST PASS");
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn add_args_never_treat_flags_as_checksum() {
+        let a = args(&["fetchrq", "--add", "https://x/f.iso", "--no-launch"]);
+        assert_eq!(parse_add_args(&a, 1), ("https://x/f.iso".into(), None));
+
+        let a = args(&["fetchrq", "--add", "https://x/f.iso", "abc123"]);
+        assert_eq!(
+            parse_add_args(&a, 1),
+            ("https://x/f.iso".into(), Some("abc123".into()))
+        );
+
+        let a = args(&["fetchrq", "--add", "https://x/f.iso"]);
+        assert_eq!(parse_add_args(&a, 1), ("https://x/f.iso".into(), None));
+    }
 }

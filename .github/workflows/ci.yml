@@ -33,14 +33,42 @@ jobs:
       - name: checksum-utils tests
         working-directory: firefox-extension
         run: node --test test/checksum-utils.test.js
+      - name: eslint
+        working-directory: firefox-extension
+        run: npx --yes eslint@9 .
+      - name: web-ext lint
+        working-directory: firefox-extension
+        run: npx --yes web-ext lint --source-dir . --ignore-files "test/**" --ignore-files "eslint.config.mjs"
 
   audit:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
     steps:
       - uses: actions/checkout@v4
       - uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - name: System deps for eframe/egui
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y aria2 libgtk-3-dev libxkbcommon-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libgl1-mesa-dev
+      - name: cargo check on MSRV
+        run: cargo check --all-targets
 
   secrets:
     runs-on: ubuntu-latest

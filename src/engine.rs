@@ -5,7 +5,31 @@
 //! in without touching the UI. `MockEngine` is used by tests.
 
 use anyhow::Result;
-use serde_json::Value;
+
+/// A typed snapshot of one download's status, so the UI never depends on the
+/// engine's wire format (e.g. aria2's JSON shape).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DownloadStatus {
+    pub status: String,
+    pub connections: Option<u64>,
+    pub download_speed: u64,
+    pub completed_length: u64,
+    pub total_length: u64,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub file_path: Option<String>,
+}
+
+impl DownloadStatus {
+    /// Remaining time in seconds at the current speed, if known.
+    pub fn eta_seconds(&self) -> Option<u64> {
+        if self.download_speed == 0 || self.total_length == 0 {
+            return None;
+        }
+        let remaining = self.total_length.saturating_sub(self.completed_length);
+        Some(remaining / self.download_speed)
+    }
+}
 
 /// Everything that changes the engine's state.
 pub trait EngineControl {
@@ -23,10 +47,10 @@ pub trait EngineControl {
 
 /// Everything that is only read.
 pub trait EngineStatus {
-    fn tell_status(&self, gid: &str) -> Result<Value>;
+    fn tell_status(&self, gid: &str) -> Result<DownloadStatus>;
     /// Batch status query. The default loops; engines can override with a
     /// single round trip (aria2 uses system.multicall).
-    fn tell_status_many(&self, gids: &[String]) -> Result<Vec<Value>> {
+    fn tell_status_many(&self, gids: &[String]) -> Result<Vec<DownloadStatus>> {
         gids.iter().map(|g| self.tell_status(g)).collect()
     }
 }
@@ -48,7 +72,7 @@ pub mod mock {
 
     #[derive(Default)]
     pub struct MockEngine {
-        pub downloads: Mutex<HashMap<String, Value>>,
+        pub downloads: Mutex<HashMap<String, DownloadStatus>>,
         pub paused: Mutex<bool>,
         pub next: Mutex<u32>,
         pub fail: Mutex<bool>,
@@ -62,9 +86,13 @@ pub mod mock {
             let mut n = self.next.lock().unwrap();
             *n += 1;
             let gid = format!("gid{n}");
+            let _ = (url, dir, checksum);
             self.downloads.lock().unwrap().insert(
                 gid.clone(),
-                serde_json::json!({"status":"active","url":url,"dir":dir,"checksum":checksum}),
+                DownloadStatus {
+                    status: "active".into(),
+                    ..Default::default()
+                },
             );
             Ok(gid)
         }
@@ -73,18 +101,16 @@ pub mod mock {
                 .lock()
                 .unwrap()
                 .get_mut(gid)
-                .map(|v| v["status"] = serde_json::json!("paused"))
+                .map(|s| s.status = "paused".into())
                 .ok_or_else(|| anyhow::anyhow!("unknown gid"))
-                .map(|_| ())
         }
         fn unpause(&self, gid: &str) -> Result<()> {
             self.downloads
                 .lock()
                 .unwrap()
                 .get_mut(gid)
-                .map(|v| v["status"] = serde_json::json!("active"))
+                .map(|s| s.status = "active".into())
                 .ok_or_else(|| anyhow::anyhow!("unknown gid"))
-                .map(|_| ())
         }
         fn remove(&self, gid: &str) -> Result<()> {
             self.downloads
@@ -108,7 +134,7 @@ pub mod mock {
     }
 
     impl EngineStatus for MockEngine {
-        fn tell_status(&self, gid: &str) -> Result<Value> {
+        fn tell_status(&self, gid: &str) -> Result<DownloadStatus> {
             self.downloads
                 .lock()
                 .unwrap()
@@ -129,11 +155,11 @@ mod tests {
         let gid = e
             .add_uri("https://example.com/f.iso", "/tmp", None)
             .unwrap();
-        assert_eq!(e.tell_status(&gid).unwrap()["status"], "active");
+        assert_eq!(e.tell_status(&gid).unwrap().status, "active");
         e.pause(&gid).unwrap();
-        assert_eq!(e.tell_status(&gid).unwrap()["status"], "paused");
+        assert_eq!(e.tell_status(&gid).unwrap().status, "paused");
         e.unpause(&gid).unwrap();
-        assert_eq!(e.tell_status(&gid).unwrap()["status"], "active");
+        assert_eq!(e.tell_status(&gid).unwrap().status, "active");
         let batch = e.tell_status_many(std::slice::from_ref(&gid)).unwrap();
         assert_eq!(batch.len(), 1);
         e.remove(&gid).unwrap();
