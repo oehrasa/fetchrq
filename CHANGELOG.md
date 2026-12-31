@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-30)
 
 ### Added
 - egui GUI on top of aria2 JSON-RPC: queue, progress, speed, status
@@ -23,3 +23,22 @@
   detection, native-messaging host, signed builds
 - CLI: `--add <url> [sha256] [--no-launch]`, `--resolve <url>`,
   `--selftest <url> [sha256]`, `--nmhost`, `--help`
+- ETA estimate in the queue view
+- Global download schedule (settings); pauses active downloads outside the window
+- Duplicate-URL detection for the add box and browser/IPC adds
+- Queue import/export (JSON)
+- Typed download error reasons (checksum mismatch, remote changed, engine, other)
+- systemd user unit (`packaging/fetchrq.service`), installed with `WITH_SYSTEMD=1`
+- Platform support notes in the README (Linux-only)
+
+### Changed
+- Engine status is a typed `DownloadStatus` (aria2 JSON shape no longer leaks into the UI)
+- Precheck/dedupe logic lives in `src/precheck.rs`; config/queue writes are atomic
+- Checksum verification log rotates while keeping its hash chain
+- Bounded reads for checksum bodies and IPC request lines
+- Firefox connector: better page checksum detection (sum-file lines, BSD format,
+  labelled hashes closest to the filename)
+
+### CI / Dependencies
+- CI: eslint + web-ext lint, cargo-deny (`deny.toml`), MSRV check; MSRV 1.96
+- Bumped zbus (advisory fixes) and cookie 0.18.4 (RUSTSEC-2026-0594)
