@@ -126,6 +126,9 @@ cd firefox-extension && node --test test/checksum-utils.test.js
 cargo test -- --ignored
 ```
 
+Performance probes and the required benchmark methodology are documented in
+[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+
 ## Platform support
 
 fetchrq targets **Linux desktop** today. The following are Linux-only and would
