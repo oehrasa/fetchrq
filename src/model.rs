@@ -307,6 +307,45 @@ pub fn import_queue_file(path: &std::path::Path) -> Result<Vec<QueueItem>, Strin
     serde_json::from_str(&text).map_err(|e| e.to_string())
 }
 
+/// Find a non-terminal queue item with this URL, if any.
+pub fn find_pending_url<'a>(queue: &'a [QueueItem], url: &str) -> Option<&'a QueueItem> {
+    queue.iter().find(|q| q.url == url && !q.is_terminal())
+}
+
+/// True when a non-terminal item with this URL is already queued.
+pub fn has_pending_url(queue: &[QueueItem], url: &str) -> bool {
+    find_pending_url(queue, url).is_some()
+}
+
+/// Merge imported items into an existing queue: assign fresh ids starting at
+/// `base_id`, reset runtime state, and skip URLs already queued (non-terminal).
+/// Returns `(added, skipped)`.
+pub fn merge_imported(
+    queue: &mut Vec<QueueItem>,
+    items: Vec<QueueItem>,
+    base_id: u64,
+) -> (usize, usize) {
+    let mut added = 0;
+    let mut skipped = 0;
+    for (k, mut it) in items.into_iter().enumerate() {
+        it.id = base_id + k as u64;
+        it.gid = None;
+        it.state = State::Waiting;
+        it.progress = 0.0;
+        it.file_path = None;
+        it.verified_hash = None;
+        it.eta.clear();
+        it.error = None;
+        if has_pending_url(queue, &it.url) {
+            skipped += 1;
+            continue;
+        }
+        queue.push(it);
+        added += 1;
+    }
+    (added, skipped)
+}
+
 pub fn parse_hhmm(s: &str) -> Option<NaiveTime> {
     NaiveTime::parse_from_str(s.trim(), "%H:%M").ok()
 }
@@ -444,6 +483,55 @@ mod tests {
             let back: DownloadError = serde_json::from_str(&j).unwrap();
             assert_eq!(back, e);
         }
+    }
+
+    #[test]
+    fn pending_url_helpers() {
+        let q = vec![QueueItem::new(1, "https://x/a".into(), "/tmp".into(), None)];
+        assert!(has_pending_url(&q, "https://x/a"));
+        assert!(!has_pending_url(&q, "https://x/b"));
+        assert_eq!(find_pending_url(&q, "https://x/a").map(|i| i.id), Some(1));
+
+        let mut done = QueueItem::new(2, "https://x/c".into(), "/tmp".into(), None);
+        done.state = State::Complete;
+        let q2 = vec![done];
+        assert!(!has_pending_url(&q2, "https://x/c"));
+    }
+
+    #[test]
+    fn merge_imported_resets_and_skips_duplicates() {
+        let mut queue = vec![
+            QueueItem::new(1, "https://x/dup.iso".into(), "/tmp".into(), None),
+            {
+                let mut it = QueueItem::new(2, "https://x/done.iso".into(), "/tmp".into(), None);
+                it.state = State::Complete;
+                it
+            },
+        ];
+        let dup = QueueItem::new(50, "https://x/dup.iso".into(), "/tmp".into(), None);
+        let mut done = QueueItem::new(51, "https://x/done.iso".into(), "/tmp".into(), None);
+        done.state = State::Complete;
+        done.gid = Some("g1".into());
+        done.file_path = Some("/tmp/done.iso".into());
+        done.verified_hash = Some("h".into());
+        done.error = Some(DownloadError::ChecksumMismatch);
+        let new = QueueItem::new(52, "https://x/new.iso".into(), "/tmp".into(), None);
+
+        let (added, skipped) = merge_imported(&mut queue, vec![dup, done, new], 100);
+        assert_eq!((added, skipped), (2, 1));
+        assert_eq!(queue.len(), 4);
+
+        let done_item = queue
+            .iter()
+            .find(|q| q.url == "https://x/done.iso" && q.id >= 100)
+            .expect("imported done.iso should be added");
+        assert_eq!(done_item.state, State::Waiting);
+        assert!(done_item.gid.is_none());
+        assert!(done_item.file_path.is_none());
+        assert!(done_item.verified_hash.is_none());
+        assert!(done_item.error.is_none());
+        // ids follow the source order (index 1 for done.iso)
+        assert_eq!(done_item.id, 101);
     }
 
     #[test]

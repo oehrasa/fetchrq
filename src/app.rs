@@ -324,7 +324,7 @@ impl FetchrqApp {
         let before = urls.len();
         let urls: Vec<String> = urls
             .into_iter()
-            .filter(|u| !self.queue.iter().any(|q| q.url == *u && !q.is_terminal()))
+            .filter(|u| !crate::model::has_pending_url(&self.queue, u))
             .collect();
         let skipped = before - urls.len();
         if urls.is_empty() {
@@ -880,9 +880,7 @@ impl FetchrqApp {
                         continue;
                     }
                     // Don't queue the same URL twice while it is still pending.
-                    if let Some(existing) =
-                        self.queue.iter().find(|q| q.url == url && !q.is_terminal())
-                    {
+                    if let Some(existing) = crate::model::find_pending_url(&self.queue, &url) {
                         let _ = reply.send(serde_json::json!({
                             "ok": true,
                             "id": existing.id,
@@ -1231,30 +1229,11 @@ impl FetchrqApp {
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_millis() as u64 * 1000)
                     .unwrap_or(0);
-                let mut added = 0;
-                for (k, mut it) in items.into_iter().enumerate() {
-                    // Fresh id/state; never inherit a stale gid or file path.
-                    it.id = base + k as u64;
-                    it.gid = None;
-                    it.state = State::Waiting;
-                    it.progress = 0.0;
-                    it.file_path = None;
-                    it.verified_hash = None;
-                    it.eta.clear();
-                    if self
-                        .queue
-                        .iter()
-                        .any(|q| q.url == it.url && !q.is_terminal())
-                    {
-                        continue;
-                    }
-                    self.queue.push(it);
-                    added += 1;
-                }
+                let (added, skipped) = crate::model::merge_imported(&mut self.queue, items, base);
                 self.dirty = true;
                 self.finish_done = false;
                 self.say(format!(
-                    "Imported {added} item(s) (queue now {} rows)",
+                    "Imported {added} item(s), skipped {skipped} (queue now {} rows)",
                     self.queue.len()
                 ));
             }
