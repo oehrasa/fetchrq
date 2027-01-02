@@ -1,6 +1,6 @@
 [package]
 name = "fetchrq"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.96"
 description = "Download manager with a reliable scheduler and mandatory SHA-256 verification"
@@ -9,6 +9,8 @@ readme = "README.md"
 keywords = ["download-manager", "aria2", "scheduler", "checksum", "egui"]
 categories = ["command-line-utilities", "gui"]
 
+[profile.release]
+strip = true
 
 [dependencies]
 anyhow = "1.0.105"

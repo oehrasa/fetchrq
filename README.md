@@ -45,16 +45,35 @@ that happened with several ISOs:
 
 ## Install (user)
 
+### Packaged builds
+
+Each `v*` tag publishes a GitHub Release (built by `.github/workflows/release.yml`):
+
+- `fetchrq_<version>_amd64.deb` — Debian/Ubuntu package (`sudo apt install ./fetchrq_<version>_amd64.deb`);
+  installs the binary, desktop entry, icon, systemd user unit and Firefox native-messaging host
+- `fetchrq-<version>-x86_64.AppImage` — portable bundle (`chmod +x` and run; includes `aria2c`;
+  needs FUSE 2, or run with `--appimage-extract-and-run` if FUSE is unavailable)
+- `fetchrq-<version>-x86_64.tar.gz` — standalone binary, desktop entry, icon, systemd unit and docs
+- `SHA256SUMS` — checksums for the files above
+
+The `.deb` requires `aria2` (pulled in as a dependency); the tarball needs `aria2` installed.
+
+### From source
+
 ```bash
-./scripts/install.sh          # builds, installs ~/.local/bin/fetchrq + desktop entry
+./scripts/install.sh          # builds, installs ~/.local/bin/fetchrq + desktop entry + icon
 ```
 
 The Firefox connector is optional:
 
 ```bash
 ./scripts/install-firefox-host.sh
-# then install the signed XPI from dist/ via about:addons → ⚙ → Install Add-on From File
+# then install the signed XPI from the GitHub Release (or addons.mozilla.org once listed)
+# via about:addons → ⚙ → Install Add-on From File
 ```
+
+For development, an unsigned work-in-progress build can be packed with
+`cd firefox-extension && npx web-ext build`.
 
 ### Autostart with systemd (optional)
 
@@ -128,6 +147,17 @@ cargo test -- --ignored
 
 Performance probes and the required benchmark methodology are documented in
 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+
+### Packaging a release
+
+```bash
+./scripts/package.sh                # builds release binary, .deb, AppImage, .tar.gz, SHA256SUMS into dist/
+./scripts/package.sh --skip-build   # reuse target/release/fetchrq
+```
+
+Pushing a tag that matches the `Cargo.toml` version (e.g. `v0.1.0`) triggers the
+Release workflow, which builds the same packages and attaches them to a GitHub
+Release. `workflow_dispatch` builds the artifacts without publishing a release.
 
 ## Platform support
 

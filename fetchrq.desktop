@@ -2,9 +2,9 @@
 Name=fetchrq
 Comment=Download manager with scheduler and checksum verification
 Exec=fetchrq
-Icon=document-save
+Icon=fetchrq
 Terminal=false
 StartupNotify=true
 StartupWMClass=fetchrq
 Type=Application
-Categories=Network;FileTransfer;Qt;
+Categories=Network;FileTransfer;

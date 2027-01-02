@@ -2,7 +2,8 @@
 # Registers fetchrq as a Firefox native-messaging host for the fetchrq-connector
 # extension (extension id: fetchrq-connector@oehrasa.github.io).
 set -eu
-FETCHRQ_BIN="${FETCHRQ_BIN:-$(command -v fetchrq || echo "$HOME/Projects/fetchrq/target/release/fetchrq")}"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+FETCHRQ_BIN="${FETCHRQ_BIN:-$(command -v fetchrq || echo "$ROOT/target/release/fetchrq")}"
 WRAPPER="$HOME/.local/bin/fetchrq-nmhost"
 HOST_DIR="$HOME/.mozilla/native-messaging-hosts"
 

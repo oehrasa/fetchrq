@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.1 (2027-01-02)
+
+### Added
+- Release workflow (`.github/workflows/release.yml`) and `scripts/package.sh`:
+  builds and publishes `.deb`, AppImage, tarball and `SHA256SUMS` on `v*` tags
+- App icon installed by desktop entry and packages (`Icon=fetchrq`)
+
+### Changed
+- Bumped zbus to 5.19.3 / 6.12.0 (RUSTSEC-2026-0752)
+- Release profile strips symbols
+- `install-firefox-host.sh` resolves the local binary relative to the repo
+
 ## 0.1.0 (2026-12-30)
 
 ### Added

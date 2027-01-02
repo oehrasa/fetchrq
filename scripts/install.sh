@@ -10,9 +10,12 @@ if [ ! -x "$BIN" ]; then
   cargo build --release --manifest-path "$ROOT/Cargo.toml"
 fi
 
-mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications"
+mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" \
+  "$HOME/.local/share/icons/hicolor/128x128/apps"
 ln -sf "$BIN" "$HOME/.local/bin/fetchrq"
 sed "s|^Exec=.*|Exec=fetchrq|" "$ROOT/fetchrq.desktop" > "$HOME/.local/share/applications/fetchrq.desktop"
+install -m644 "$ROOT/firefox-extension/icons/icon-128.png" \
+  "$HOME/.local/share/icons/hicolor/128x128/apps/fetchrq.png"
 update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 
 if [ "${WITH_FIREFOX_HOST:-1}" = "1" ]; then
